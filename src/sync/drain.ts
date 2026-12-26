@@ -39,6 +39,8 @@ export interface DrainDeps {
    * one tick can empty the entire outbox. Defaults to 5.
    */
   maxDropsPerTick?: number;
+  /** Called after every completed tick, whatever its result. Must not throw. */
+  afterTick?: () => void;
 }
 
 export interface DrainTally {
@@ -257,6 +259,7 @@ export function startDrain(deps: DrainDeps) {
     if (inFlight) return inFlight;
     const run = tickAt(now()).finally(() => {
       inFlight = null;
+      deps.afterTick?.();
     });
     inFlight = run;
     return run;

@@ -137,6 +137,8 @@ All configuration is via environment variables (see `.env.example`):
 | `SINGLE_ALBUM_NAME` | | `WhatsApp` | Album name when `ALBUM_MODE=single` |
 | `MEDIA_TYPES` | | `image,video` | Subset of `image,video` |
 | `BACKFILL` | | `true` | Request WhatsApp history sync on link |
+| `SYNC_REACTION_EMOJI` | | off | Reaction added when a photo or video is captured and queued, e.g. `⏳` |
+| `STORED_REACTION_EMOJI` | | off | Reaction that replaces it once Immich has stored the file, e.g. `✅`. Not sent for `.zip` imports |
 | `WA_AUTH_DIR` | | `./data/auth` | Where Baileys stores auth |
 | `DEDUP_DB` | | `./data/synced.db` | sqlite dedup database |
 | `OUTBOX_DIR` | | `./data/outbox` | Where media is staged before upload. Must be a directory used for nothing else: the daemon refuses to start if it is the same as, contains, or sits inside `WA_AUTH_DIR` or the `DEDUP_DB` **file** itself (not just its parent directory — `OUTBOX_DIR=./data/outbox` alongside `DEDUP_DB=./data/synced.db` is the shipped default and stays legal), and it also refuses to start if the directory already has unrelated files in it. Its startup sweep deletes every unrecognised file from this directory, so give it a dedicated, empty directory. |

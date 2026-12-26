@@ -201,6 +201,12 @@ describe('ingest', () => {
     expect(await ing.ingest(sock as never, msg())).toBe('queued');
   });
 
+  it('does not wait for a reaction that never completes', async () => {
+    const { ing, sock } = setup({ reactionEmoji: 'X' });
+    sock.sendMessage.mockReturnValueOnce(new Promise(() => {}) as never);
+    expect(await ing.ingest(sock as never, msg())).toBe('queued');
+  });
+
   it('reports error and queues nothing when staging fails', async () => {
     const db = openDb(':memory:');
     const dedup = new DedupStore(db);

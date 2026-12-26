@@ -1,5 +1,5 @@
 import { rm } from 'node:fs/promises';
-import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
+import type { WAMessage, WAMessageKey, WASocket } from '@whiskeysockets/baileys';
 import type { AppConfig, GroupConfig } from '../types.ts';
 import { withRetry } from '../util/retry.ts';
 import { extractMedia, type ExtractDeps } from '../wa/mediaExtractor.ts';
@@ -38,6 +38,8 @@ export interface IngestDeps {
    * callback so ingest keeps knowing nothing about WhatsApp alerting.
    */
   onCaptureFailed?: (info: { messageId: string; groupJid: string; error: string }) => void;
+  /** Remember a queued message so it can be reacted to once Immich has it. */
+  trackReaction?: (messageId: string, key: WAMessageKey) => void;
 }
 
 export type IngestOutcome =
@@ -181,17 +183,26 @@ export function createIngest(deps: IngestDeps) {
       return 'error';
     }
 
-    // Mark the message in WhatsApp. This now means "captured safely", not
-    // "already in Immich" — drain runs later and holds no socket. A failed
-    // reaction must not change the outcome: the media is already durable.
-    if (deps.config.reactionEmoji && m.key) {
+    // Reactions are cosmetic from here on: the media is already durable, so a
+    // failure is logged and never changes the outcome.
+    const reactionFailed = (err: unknown): void =>
+      deps.logger.warn(
+        { messageId: item.messageId, err: err instanceof Error ? err.message : String(err) },
+        'reaction failed',
+      );
+    if (m.key) {
       try {
-        await sock.sendMessage(jid, { react: { text: deps.config.reactionEmoji, key: m.key } });
+        deps.trackReaction?.(item.messageId, m.key);
       } catch (err) {
-        deps.logger.warn(
-          { messageId: item.messageId, err: (err as Error).message },
-          'reaction failed',
-        );
+        reactionFailed(err);
+      }
+      // This one means "captured safely", not "already in Immich". Not awaited:
+      // a send can hang on a half-open socket, and messages are processed one
+      // after another, so waiting would hold up capturing the next photo.
+      if (deps.config.reactionEmoji) {
+        void sock
+          .sendMessage(jid, { react: { text: deps.config.reactionEmoji, key: m.key } })
+          .catch(reactionFailed);
       }
     }
 

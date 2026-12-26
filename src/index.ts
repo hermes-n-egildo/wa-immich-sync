@@ -18,6 +18,7 @@ import { DedupStore } from './sync/dedupStore.ts';
 import { OutboxStore } from './sync/outboxStore.ts';
 import { createIngest } from './sync/ingest.ts';
 import { startDrain } from './sync/drain.ts';
+import { createSyncedReactor, PendingReactionStore } from './sync/reactions.ts';
 import { ensureOutboxDirWritable, sweepOrphans } from './sync/staging.ts';
 import { OldestAnchors, startBackfill } from './sync/backfill.ts';
 import { handleBackfillMessage } from './sync/backfillIngest.ts';
@@ -108,6 +109,17 @@ async function main(): Promise<void> {
     logger,
   });
 
+  const pendingReactions = config.storedReactionEmoji ? new PendingReactionStore(db) : undefined;
+  const flushReactions =
+    config.storedReactionEmoji && pendingReactions
+      ? createSyncedReactor({
+          store: pendingReactions,
+          emoji: config.storedReactionEmoji,
+          getSock: () => (currentSock?.ws.isOpen ? currentSock : null),
+          logger,
+        })
+      : undefined;
+
   const ingest = createIngest({
     config,
     dedup,
@@ -115,6 +127,7 @@ async function main(): Promise<void> {
     outboxDir,
     logger,
     extractDeps: { logger },
+    trackReaction: pendingReactions && ((messageId, key) => pendingReactions.add(messageId, key)),
     onCaptureFailed: ({ messageId, groupJid, error }) => {
       // Fire-and-forget: ingest is on the message hot path and must not wait
       // on a WhatsApp round-trip. raise() never throws, but .catch anyway —
@@ -130,7 +143,14 @@ async function main(): Promise<void> {
     },
   });
   const drainSettings = getDrainSettings();
-  const drain = startDrain({ immich, outbox, logger, ...drainSettings });
+  const drain = startDrain({
+    immich,
+    outbox,
+    logger,
+    ...drainSettings,
+    // Also retries reactions that failed or were owed while disconnected.
+    afterTick: () => void flushReactions?.(),
+  });
   logger.info({ ...drainSettings, outboxDir, pending: outbox.depth() }, 'drain started');
   // Run a first pass immediately instead of waiting out the full
   // DRAIN_INTERVAL_MS (30s default): otherwise a backlog built up while the

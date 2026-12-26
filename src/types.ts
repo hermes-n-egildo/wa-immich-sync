@@ -27,8 +27,10 @@ export interface AppConfig {
    * any subject and add the bot to it.
    */
   backfillGroupJid?: string;
-  /** Emoji to react with on each synced message; unset/empty = feature off. */
+  /** Reaction once media is captured on disk and queued; unset/empty = off. */
   reactionEmoji?: string;
+  /** Reaction once Immich has stored the media; unset/empty = off. */
+  storedReactionEmoji?: string;
 }
 
 /** A downloadable piece of media extracted from a WhatsApp message. */
