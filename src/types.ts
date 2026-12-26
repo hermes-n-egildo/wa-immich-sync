@@ -21,8 +21,12 @@ export interface AppConfig {
   albumMode: AlbumMode;
   /** Album name used when albumMode === 'single'. Defaults to "WhatsApp". */
   singleAlbumName?: string;
-  /** Name of a dedicated group where exported-chat .zip archives are imported. */
-  backfillGroupName: string;
+  /**
+   * Exact jid of a dedicated group where exported-chat .zip archives are
+   * imported; unset = feature off. Never a name: anyone can create a group with
+   * any subject and add the bot to it.
+   */
+  backfillGroupJid?: string;
   /** Emoji to react with on each synced message; unset/empty = feature off. */
   reactionEmoji?: string;
 }

@@ -14,7 +14,7 @@ import {
 
 const KEYS = [
   'WHITELIST_GROUPS',
-  'BACKFILL_GROUP_NAME',
+  'BACKFILL_GROUP_JID',
   'ALBUM_MODE',
   'SINGLE_ALBUM_NAME',
   'MEDIA_TYPES',
@@ -46,7 +46,7 @@ describe('loadConfig', () => {
     expect(c.mediaTypes).toEqual(['image', 'video']);
     expect(c.backfill).toBe(true);
     expect(c.albumMode).toBe('per-group');
-    expect(c.backfillGroupName).toBe('wa-immich-backfill');
+    expect(c.backfillGroupJid).toBeUndefined();
     expect(c.reactionEmoji).toBeUndefined();
   });
 
@@ -63,20 +63,29 @@ describe('loadConfig', () => {
     expect(() => loadConfig()).toThrow();
   });
 
-  it('honors overrides for media types, backfill, album mode and group name', () => {
+  it('honors overrides for media types, backfill, album mode and backfill group', () => {
     process.env.WHITELIST_GROUPS = 'X';
     process.env.MEDIA_TYPES = 'image';
     process.env.BACKFILL = 'false';
     process.env.ALBUM_MODE = 'single';
     process.env.SINGLE_ALBUM_NAME = 'All';
-    process.env.BACKFILL_GROUP_NAME = 'bf';
+    process.env.BACKFILL_GROUP_JID = ' 222@g.us ';
     const c = loadConfig();
     expect(c.mediaTypes).toEqual(['image']);
     expect(c.backfill).toBe(false);
     expect(c.albumMode).toBe('single');
     expect(c.singleAlbumName).toBe('All');
-    expect(c.backfillGroupName).toBe('bf');
+    expect(c.backfillGroupJid).toBe('222@g.us');
   });
+
+  it.each(['wa-immich-backfill', '123@s.whatsapp.net', '1@g.us,2@g.us'])(
+    'rejects %s as BACKFILL_GROUP_JID',
+    (value) => {
+      process.env.WHITELIST_GROUPS = 'X';
+      process.env.BACKFILL_GROUP_JID = value;
+      expect(() => loadConfig()).toThrow(/BACKFILL_GROUP_JID/);
+    },
+  );
 });
 
 describe('outbox settings', () => {

@@ -44,10 +44,13 @@ async function main(): Promise<void> {
       whitelist: config.whitelist,
       backfill: config.backfill,
       albumMode: config.albumMode,
-      backfillGroup: config.backfillGroupName,
+      backfillGroup: config.backfillGroupJid ?? '(off)',
     },
     'wa-immich-sync starting',
   );
+  if (process.env.BACKFILL_GROUP_NAME && !config.backfillGroupJid) {
+    logger.warn('BACKFILL_GROUP_NAME is no longer used; zip backfill is off until BACKFILL_GROUP_JID is set');
+  }
 
   const immich = new ImmichClient({ baseUrl: immichUrl, apiKey: immichApiKey });
 
@@ -177,9 +180,6 @@ async function main(): Promise<void> {
   };
   let backfill: { stop: () => void } | null = null;
 
-  // Dedicated group where exported-chat .zip archives are imported, resolved by
-  // name on connect (and lazily when a document arrives from an unknown group).
-  let backfillGroupJid: string | null = null;
   let backfillDefaultAlbum = config.singleAlbumName ?? 'WhatsApp Backfill';
 
   // WhatsApp can deliver the initial history batch ~200ms after connect —
@@ -203,25 +203,11 @@ async function main(): Promise<void> {
       noteWaActivity();
       await whitelistGate.wait();
       const jid = m.key?.remoteJid ?? '';
-      const hasDocument = JSON.stringify(m.message ?? {}).includes('documentMessage');
-
-      // Lazily identify the backfill group by name when a document shows up from
-      // an unknown group (handles the group being created after startup).
-      if (hasDocument && jid.endsWith('@g.us') && jid !== backfillGroupJid && !whitelistJids.has(jid)) {
-        try {
-          const meta = await sock.groupMetadata(jid);
-          if (meta.subject === config.backfillGroupName) {
-            backfillGroupJid = jid;
-            logger.info({ jid }, 'backfill group resolved (lazy)');
-          }
-        } catch {
-          // not resolvable — ignore
-        }
-      }
 
       // Zip archives dropped in the dedicated backfill group are imported, not
-      // treated as normal media.
-      if (backfillGroupJid && jid === backfillGroupJid) {
+      // treated as normal media. Exact jid only: a group's subject is chosen by
+      // whoever created it, so it must never authorize a download.
+      if (config.backfillGroupJid && jid === config.backfillGroupJid) {
         const handled = await handleBackfillMessage(sock, m, {
           outbox,
           dedup,
@@ -279,12 +265,9 @@ async function main(): Promise<void> {
         );
 
         // Dedicated backfill group.
-        const bf = groups.find((g) => g.subject === config.backfillGroupName);
-        backfillGroupJid = bf?.id ?? null;
-        logger.info(
-          { name: config.backfillGroupName, jid: backfillGroupJid ?? '(not found)' },
-          'backfill group resolved',
-        );
+        if (config.backfillGroupJid && !groups.some((g) => g.id === config.backfillGroupJid)) {
+          logger.warn({ jid: config.backfillGroupJid }, 'backfill group not among joined groups');
+        }
       } catch (err) {
         logger.warn({ err: (err as Error).message }, 'group resolution failed');
       }

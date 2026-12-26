@@ -1,0 +1,124 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import AdmZip from 'adm-zip';
+import Database from 'better-sqlite3';
+import type { WAMessage } from '@whiskeysockets/baileys';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+/**
+ * Drives the real daemon entry point with a fake WhatsApp client. Anyone can
+ * create a group with any subject and add the bot to it, so a group's name must
+ * never decide whether its zip archives are downloaded and imported.
+ */
+
+const APPROVED = '222@g.us';
+const IMPOSTOR = '999@g.us';
+const BACKFILL_NAME = 'wa-immich-backfill';
+
+const mocks = vi.hoisted(() => ({
+  startWaClient: vi.fn(),
+  download: vi.fn(),
+}));
+
+vi.mock('../src/wa/client.ts', () => ({ startWaClient: mocks.startWaClient }));
+vi.mock('@whiskeysockets/baileys', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@whiskeysockets/baileys')>()),
+  downloadMediaMessage: mocks.download,
+}));
+
+function zipBuffer(): Buffer {
+  const zip = new AdmZip();
+  zip.addFile('IMG-20240101-WA0001.jpg', Buffer.from('fake-jpeg-bytes'));
+  return zip.toBuffer();
+}
+
+function zipMessage(jid: string): WAMessage {
+  return {
+    key: { remoteJid: jid, id: `zip-${jid}`, fromMe: false },
+    messageTimestamp: 1_700_000_000,
+    message: {
+      documentMessage: { fileName: 'export.zip', mimetype: 'application/zip', caption: 'Sender Album' },
+    },
+  } as unknown as WAMessage;
+}
+
+function fakeSock(groups: Array<{ id: string; subject: string }>) {
+  return {
+    groupFetchAllParticipating: vi.fn(async () => Object.fromEntries(groups.map((g) => [g.id, g]))),
+    groupMetadata: vi.fn(async (jid: string) => ({ id: jid, subject: BACKFILL_NAME })),
+    sendMessage: vi.fn(async () => undefined),
+    updateMediaMessage: vi.fn(),
+  };
+}
+
+let dir: string;
+let dbPath: string;
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'wa-backfill-auth-'));
+  dbPath = join(dir, 'synced.db');
+  vi.resetModules();
+  mocks.startWaClient.mockReset().mockResolvedValue(undefined);
+  mocks.download.mockReset().mockResolvedValue(zipBuffer());
+  vi.stubEnv('WHITELIST_GROUPS', '111@g.us');
+  vi.stubEnv('BACKFILL', 'false');
+  vi.stubEnv('BACKFILL_GROUP_NAME', '');
+  vi.stubEnv('BACKFILL_GROUP_JID', '');
+  vi.stubEnv('IMMICH_URL', 'http://127.0.0.1:9');
+  vi.stubEnv('IMMICH_API_KEY', 'test-key');
+  vi.stubEnv('OUTBOX_DIR', join(dir, 'outbox'));
+  vi.stubEnv('DEDUP_DB', dbPath);
+  vi.stubEnv('WA_AUTH_DIR', join(dir, 'auth'));
+  vi.stubEnv('HEALTH_FILE', join(dir, 'health.json'));
+  vi.stubEnv('LOG_LEVEL', 'silent');
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+/** Boot src/index.ts, connect with `groups`, then deliver a zip from `from`. */
+async function deliverZip(groups: Array<{ id: string; subject: string }>, from: string) {
+  await import('../src/index.ts');
+  await vi.waitFor(() => expect(mocks.startWaClient).toHaveBeenCalled());
+  const opts = mocks.startWaClient.mock.calls[0]![0];
+  const sock = fakeSock(groups);
+  await opts.onReady(sock);
+  await opts.onMessage(sock, zipMessage(from));
+
+  const db = new Database(dbPath, { readonly: true });
+  const { n } = db.prepare('SELECT COUNT(*) AS n FROM outbox').get() as { n: number };
+  db.close();
+  return { downloads: mocks.download.mock.calls.length, rows: n, replies: sock.sendMessage.mock.calls.length };
+}
+
+const NOTHING = { downloads: 0, rows: 0, replies: 0 };
+
+describe('zip backfill authorization', () => {
+  it('imports a zip from the exact configured group jid', async () => {
+    vi.stubEnv('BACKFILL_GROUP_JID', APPROVED);
+    const result = await deliverZip([{ id: APPROVED, subject: 'Any name' }], APPROVED);
+    expect(result).toEqual({ downloads: 1, rows: 1, replies: 1 });
+  });
+
+  it('ignores a joined group that merely has the backfill name', async () => {
+    vi.stubEnv('BACKFILL_GROUP_JID', APPROVED);
+    const groups = [
+      { id: IMPOSTOR, subject: BACKFILL_NAME },
+      { id: APPROVED, subject: BACKFILL_NAME },
+    ];
+    expect(await deliverZip(groups, IMPOSTOR)).toEqual(NOTHING);
+  });
+
+  it('ignores a same-named group the bot is added to after connecting', async () => {
+    vi.stubEnv('BACKFILL_GROUP_JID', APPROVED);
+    expect(await deliverZip([{ id: APPROVED, subject: BACKFILL_NAME }], IMPOSTOR)).toEqual(NOTHING);
+  });
+
+  it('is off when no jid is configured, even if a legacy group name is set', async () => {
+    vi.stubEnv('BACKFILL_GROUP_NAME', BACKFILL_NAME);
+    expect(await deliverZip([{ id: IMPOSTOR, subject: BACKFILL_NAME }], IMPOSTOR)).toEqual(NOTHING);
+  });
+});
