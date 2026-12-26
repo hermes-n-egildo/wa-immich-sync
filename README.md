@@ -216,10 +216,16 @@ stack, see the commented `networks:` block in `docker-compose.yml`.
 ### Upgrading from Baileys 6.x, and going back
 
 Baileys 7 rewrites part of the WhatsApp login data (`WA_AUTH_DIR`) in a form 6.x cannot read. Stop
-the daemon and copy that directory before upgrading. To go back, stop the daemon, replace the
-**whole** directory with that copy, then start the old version; changing only the code leaves
-sessions it cannot find. The copy grants access to the linked account, so store it as a credential
-and delete it when it is no longer needed. The dedup database and the outbox are not affected.
+the daemon and copy that directory before upgrading. The directory itself must be writable, not only
+the files in it. The first start converts the saved group keys once and leaves a
+`baileys-7-upgrade-done` file there.
+
+To go back, stop the daemon, replace the **whole** directory with that copy, then start the old
+version; changing only the code leaves sessions it cannot find. The copy grants access to the linked
+account, so store it as a credential and delete it when it is no longer needed. The dedup database
+and the outbox are not affected.
+
+Files the daemon creates are readable only by the user it runs as.
 
 ## Scripts
 

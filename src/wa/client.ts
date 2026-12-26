@@ -11,7 +11,7 @@ import qrcode from 'qrcode-terminal';
 import type { Logger } from '../logger.ts';
 import { startStallWatchdog } from '../util/stallWatchdog.ts';
 import { backoffDelayMs } from '../util/backoff.ts';
-import { copyLegacySenderKeys } from './legacySenderKeys.ts';
+import { upgradeAuthDir } from './authUpgrade.ts';
 
 /**
  * A healthy Baileys link exchanges keepalive frames every ~30s. Total inbound
@@ -80,12 +80,19 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
   // Reset by a successful 'open' so a healthy link always reconnects promptly.
   let reconnectAttempt = opts.reconnectAttempt ?? 0;
 
-  try {
-    const copied = await copyLegacySenderKeys(opts.authDir);
-    if (copied > 0) opts.logger.info({ copied }, 'copied group keys saved by an older version');
-  } catch (err) {
-    // Without the copy, senders are asked to resend; not a reason to stay offline.
-    opts.logger.warn({ err: (err as Error).message }, 'could not copy older group keys');
+  // Baileys creates its login files with the default mode, which would leave
+  // them readable by every user on the host.
+  process.umask(0o077);
+
+  // Only on the first start: on a reconnect the old socket may still be writing.
+  if (opts.reconnectAttempt === undefined) {
+    try {
+      if (await upgradeAuthDir(opts.authDir)) opts.logger.info('login data upgraded for Baileys 7');
+    } catch (err) {
+      // Without it, senders are asked to resend; not a reason to stay offline.
+      // The next start tries again.
+      opts.logger.warn({ err: (err as Error).message }, 'could not finish upgrading the login data');
+    }
   }
 
   const { state, saveCreds } = await useMultiFileAuthState(opts.authDir);
@@ -110,7 +117,16 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
     markOnlineOnConnect: false,
   });
 
-  sock.ev.on('creds.update', saveCreds);
+  // Every save writes the complete credentials, so a later one makes up for a
+  // failed one. Unhandled, the rejection would end the process.
+  sock.ev.on('creds.update', () => {
+    saveCreds().catch((err: Error) =>
+      opts.logger.error(
+        { err: err.message, authDir: opts.authDir },
+        'could not save the WhatsApp login data; the directory must be writable and have free space',
+      ),
+    );
+  });
 
   const watchdog = startStallWatchdog({
     timeoutMs: STALL_TIMEOUT_MS,
