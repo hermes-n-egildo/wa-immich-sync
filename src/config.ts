@@ -43,7 +43,7 @@ const appConfigSchema = z.object({
   singleAlbumName: z.string().optional(),
   backfillGroupJid: z
     .string()
-    .regex(/^[\d-]+@g\.us$/, 'BACKFILL_GROUP_JID must be an exact group jid (...@g.us), not a name')
+    .regex(/^\d+(-\d+)?@g\.us$/, 'BACKFILL_GROUP_JID must be an exact group jid (...@g.us), not a name')
     .optional(),
   reactionEmoji: z.string().min(1).optional(),
 });

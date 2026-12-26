@@ -78,14 +78,27 @@ describe('loadConfig', () => {
     expect(c.backfillGroupJid).toBe('222@g.us');
   });
 
-  it.each(['wa-immich-backfill', '123@s.whatsapp.net', '1@g.us,2@g.us'])(
-    'rejects %s as BACKFILL_GROUP_JID',
-    (value) => {
-      process.env.WHITELIST_GROUPS = 'X';
-      process.env.BACKFILL_GROUP_JID = value;
-      expect(() => loadConfig()).toThrow(/BACKFILL_GROUP_JID/);
-    },
-  );
+  it('accepts a legacy creator-timestamp jid as BACKFILL_GROUP_JID', () => {
+    process.env.WHITELIST_GROUPS = 'X';
+    process.env.BACKFILL_GROUP_JID = '111-222@g.us';
+    expect(loadConfig().backfillGroupJid).toBe('111-222@g.us');
+  });
+
+  it.each([
+    'wa-immich-backfill',
+    '123@s.whatsapp.net',
+    '1@g.us,2@g.us',
+    '@g.us',
+    '---@g.us',
+    '-123@g.us',
+    '123-@g.us',
+    '123--456@g.us',
+    '1-2-3@g.us',
+  ])('rejects %s as BACKFILL_GROUP_JID', (value) => {
+    process.env.WHITELIST_GROUPS = 'X';
+    process.env.BACKFILL_GROUP_JID = value;
+    expect(() => loadConfig()).toThrow(/BACKFILL_GROUP_JID/);
+  });
 });
 
 describe('outbox settings', () => {
