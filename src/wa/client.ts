@@ -1,6 +1,7 @@
 import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
+  proto,
   useMultiFileAuthState,
   type WAMessage,
   type WASocket,
@@ -10,6 +11,7 @@ import qrcode from 'qrcode-terminal';
 import type { Logger } from '../logger.ts';
 import { startStallWatchdog } from '../util/stallWatchdog.ts';
 import { backoffDelayMs } from '../util/backoff.ts';
+import { copyLegacySenderKeys } from './legacySenderKeys.ts';
 
 /**
  * A healthy Baileys link exchanges keepalive frames every ~30s. Total inbound
@@ -78,6 +80,14 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
   // Reset by a successful 'open' so a healthy link always reconnects promptly.
   let reconnectAttempt = opts.reconnectAttempt ?? 0;
 
+  try {
+    const copied = await copyLegacySenderKeys(opts.authDir);
+    if (copied > 0) opts.logger.info({ copied }, 'copied group keys saved by an older version');
+  } catch (err) {
+    // Without the copy, senders are asked to resend; not a reason to stay offline.
+    opts.logger.warn({ err: (err as Error).message }, 'could not copy older group keys');
+  }
+
   const { state, saveCreds } = await useMultiFileAuthState(opts.authDir);
   // Keep Baileys' own logging quiet; our app logger handles the useful events.
   const waLogger = pino({ level: 'warn' });
@@ -91,6 +101,12 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
     auth: state,
     logger: waLogger,
     syncFullHistory: opts.syncFullHistory,
+    // Baileys 7 drops FULL history unless told otherwise, even when it was
+    // requested above. The other types stay on without backfill: they carry the
+    // LID mappings 7.x needs to decrypt, and their messages are ignored because
+    // no onHistory handler is registered.
+    shouldSyncHistoryMessage: ({ syncType }) =>
+      opts.syncFullHistory || syncType !== proto.HistorySync.HistorySyncType.FULL,
     markOnlineOnConnect: false,
   });
 

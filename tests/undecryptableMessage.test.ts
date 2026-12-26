@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { createServer } from 'node:net';
+import { createServer } from 'node:http';
 import { afterEach, expect, it } from 'vitest';
 import makeWASocket, { initAuthCreds, type WASocket } from '@whiskeysockets/baileys';
 import pino from 'pino';
@@ -23,18 +23,16 @@ afterEach(() => {
 
 /** Accepts the WebSocket upgrade, then never answers: every query times out. */
 async function silentServer(): Promise<string> {
-  const server = createServer((socket) => {
+  const server = createServer();
+  server.on('upgrade', (req, socket) => {
     socket.on('error', () => {});
-    socket.once('data', (head) => {
-      const key = /sec-websocket-key: (.+)\r\n/i.exec(head.toString())![1];
-      const accept = createHash('sha1')
-        .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
-        .digest('base64');
-      socket.write(
-        `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
-      );
-    });
     cleanups.push(() => socket.destroy());
+    const accept = createHash('sha1')
+      .update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest('base64');
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   cleanups.push(() => server.close());
