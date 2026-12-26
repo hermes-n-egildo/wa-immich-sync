@@ -61,6 +61,7 @@ function setup(opts: SetupOpts | Partial<AppConfig> = {}) {
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
   const sock = { sendMessage: vi.fn(async () => undefined), updateMediaMessage: vi.fn() };
   const extract = vi.fn(async () => item());
+  const trackReaction = vi.fn();
 
   const ing = createIngest({
     config: { ...config, ...o.config },
@@ -71,9 +72,10 @@ function setup(opts: SetupOpts | Partial<AppConfig> = {}) {
     extract: extract as never,
     stageRetries: o.stageRetries,
     onCaptureFailed: o.onCaptureFailed,
+    trackReaction,
   });
   ing.setGroups([GROUP]);
-  return { ing, outbox, dedup, dir, logger, sock, extract };
+  return { ing, db, outbox, dedup, dir, logger, sock, extract, trackReaction };
 }
 
 describe('ingest', () => {
@@ -181,30 +183,24 @@ describe('ingest', () => {
     expect(outbox.due(Date.now(), 10)[0]!.albumName).toBe('WhatsApp');
   });
 
-  it('reacts with the configured emoji once the media is safely captured', async () => {
-    const { ing, sock } = setup({ reactionEmoji: 'X' });
-    await ing.ingest(sock as never, msg());
-    expect(sock.sendMessage).toHaveBeenCalledWith('g@g.us', {
-      react: { text: 'X', key: { remoteJid: 'g@g.us', id: 'A1' } },
+  it('records the pending reaction in the transaction that queues the media', async () => {
+    const { ing, db, sock, trackReaction } = setup();
+    let inTransaction = false;
+    trackReaction.mockImplementation(() => {
+      inTransaction = db.inTransaction;
     });
-  });
-
-  it('does not react when no reactionEmoji is configured', async () => {
-    const { ing, sock } = setup();
-    await ing.ingest(sock as never, msg());
-    expect(sock.sendMessage).not.toHaveBeenCalled();
-  });
-
-  it('still reports queued when the reaction fails', async () => {
-    const { ing, sock } = setup({ reactionEmoji: 'X' });
-    sock.sendMessage.mockRejectedValueOnce(new Error('rate limited'));
     expect(await ing.ingest(sock as never, msg())).toBe('queued');
+    expect(inTransaction).toBe(true);
+    expect(trackReaction).toHaveBeenCalledExactlyOnceWith('g@g.us:A1', { remoteJid: 'g@g.us', id: 'A1' });
   });
 
-  it('does not wait for a reaction that never completes', async () => {
-    const { ing, sock } = setup({ reactionEmoji: 'X' });
-    sock.sendMessage.mockReturnValueOnce(new Promise(() => {}) as never);
+  it('still queues the media when the reaction cannot be recorded', async () => {
+    const { ing, outbox, sock, trackReaction } = setup();
+    trackReaction.mockImplementation(() => {
+      throw new Error('no such table');
+    });
     expect(await ing.ingest(sock as never, msg())).toBe('queued');
+    expect(outbox.has('g@g.us:A1')).toBe(true);
   });
 
   it('reports error and queues nothing when staging fails', async () => {

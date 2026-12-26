@@ -137,8 +137,8 @@ All configuration is via environment variables (see `.env.example`):
 | `SINGLE_ALBUM_NAME` | | `WhatsApp` | Album name when `ALBUM_MODE=single` |
 | `MEDIA_TYPES` | | `image,video` | Subset of `image,video` |
 | `BACKFILL` | | `true` | Request WhatsApp history sync on link |
-| `SYNC_REACTION_EMOJI` | | off | Reaction added when a photo or video is captured and queued, e.g. `⏳` |
-| `STORED_REACTION_EMOJI` | | off | Reaction that replaces it once Immich has stored the file, e.g. `✅`. Not sent for `.zip` imports |
+| `SYNC_REACTION_EMOJI` | | off | Reaction added once a photo or video is saved on this machine and queued for upload, e.g. `⏳`. See [Progress reactions](#progress-reactions) |
+| `STORED_REACTION_EMOJI` | | off | Reaction that replaces it once the file is in Immich and in its album, e.g. `✅` |
 | `WA_AUTH_DIR` | | `./data/auth` | Where Baileys stores auth |
 | `DEDUP_DB` | | `./data/synced.db` | sqlite dedup database |
 | `OUTBOX_DIR` | | `./data/outbox` | Where media is staged before upload. Must be a directory used for nothing else: the daemon refuses to start if it is the same as, contains, or sits inside `WA_AUTH_DIR` or the `DEDUP_DB` **file** itself (not just its parent directory — `OUTBOX_DIR=./data/outbox` alongside `DEDUP_DB=./data/synced.db` is the shipped default and stays legal), and it also refuses to start if the directory already has unrelated files in it. Its startup sweep deletes every unrecognised file from this directory, so give it a dedicated, empty directory. |
@@ -163,6 +163,29 @@ as an exact JID if it contains `@g.us`. If a name matches **multiple** groups, a
 synced and a warning is logged — use a JID to target exactly one. A JID is also stable if the
 group is later renamed. **Prefer JIDs:** names are chosen by whoever creates a group, so anyone who
 adds the bot to a group with a whitelisted name gets that group synced too.
+
+### Progress reactions
+
+With both emojis set, each photo or video is marked in the chat by the linked
+account:
+
+| Reaction | Meaning |
+|---|---|
+| `⏳` | Saved on this machine's disk and queued. It is **not** in Immich yet |
+| `✅` | Uploaded to Immich and filed in its album |
+
+A reaction confirms a step, but a missing one does not prove a failure:
+
+- **No reaction:** the message was not captured, or WhatsApp has not accepted
+  the reaction yet.
+- **Still `⏳`:** Immich is unreachable or refused the file, filing it in the
+  album failed (the file itself may already be in Immich), or only the `✅` is
+  late. `npm run status` shows what is still queued.
+
+Reactions are sent one at a time, so a large backlog is marked slowly. A failed
+one is retried, also after a restart, for up to 7 days after the file reached
+Immich. Reactions only go to groups that are currently whitelisted. Files that
+come from a chat export get none.
 
 ## Backfill (older media)
 

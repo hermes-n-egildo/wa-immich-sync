@@ -29,7 +29,7 @@ export interface AppConfig {
   backfillGroupJid?: string;
   /** Reaction once media is captured on disk and queued; unset/empty = off. */
   reactionEmoji?: string;
-  /** Reaction once Immich has stored the media; unset/empty = off. */
+  /** Reaction once Immich has the media and it is filed in its album; unset/empty = off. */
   storedReactionEmoji?: string;
 }
 

@@ -18,7 +18,7 @@ import { DedupStore } from './sync/dedupStore.ts';
 import { OutboxStore } from './sync/outboxStore.ts';
 import { createIngest } from './sync/ingest.ts';
 import { startDrain } from './sync/drain.ts';
-import { createSyncedReactor, PendingReactionStore } from './sync/reactions.ts';
+import { createReactor, ReactionStore } from './sync/reactions.ts';
 import { ensureOutboxDirWritable, sweepOrphans } from './sync/staging.ts';
 import { OldestAnchors, startBackfill } from './sync/backfill.ts';
 import { handleBackfillMessage } from './sync/backfillIngest.ts';
@@ -109,13 +109,11 @@ async function main(): Promise<void> {
     logger,
   });
 
-  const pendingReactions = config.storedReactionEmoji ? new PendingReactionStore(db) : undefined;
-  const flushReactions =
-    config.storedReactionEmoji && pendingReactions
-      ? createSyncedReactor({
-          store: pendingReactions,
-          emoji: config.storedReactionEmoji,
-          getSock: () => (currentSock?.ws.isOpen ? currentSock : null),
+  const reactor =
+    config.reactionEmoji || config.storedReactionEmoji
+      ? createReactor({
+          store: new ReactionStore(db),
+          emojis: { captured: config.reactionEmoji, stored: config.storedReactionEmoji },
           logger,
         })
       : undefined;
@@ -127,7 +125,7 @@ async function main(): Promise<void> {
     outboxDir,
     logger,
     extractDeps: { logger },
-    trackReaction: pendingReactions && ((messageId, key) => pendingReactions.add(messageId, key)),
+    trackReaction: reactor?.track,
     onCaptureFailed: ({ messageId, groupJid, error }) => {
       // Fire-and-forget: ingest is on the message hot path and must not wait
       // on a WhatsApp round-trip. raise() never throws, but .catch anyway —
@@ -148,8 +146,7 @@ async function main(): Promise<void> {
     outbox,
     logger,
     ...drainSettings,
-    // Also retries reactions that failed or were owed while disconnected.
-    afterTick: () => void flushReactions?.(),
+    onSynced: reactor?.kick,
   });
   logger.info({ ...drainSettings, outboxDir, pending: outbox.depth() }, 'drain started');
   // Run a first pass immediately instead of waiting out the full
@@ -296,6 +293,10 @@ async function main(): Promise<void> {
       // against the previous (or empty) whitelist, same as before this gate.
       whitelistGate.open();
 
+      // Same whitelist as capture. Skipped if a newer connection took over while
+      // this one was still resolving its groups.
+      if (currentSock === sock) reactor?.connect(sock, whitelistJids);
+
       // Gap detection. Reports only — Phase 3 adds the catch-up traversal that
       // recovers the window. Runs after the whitelist is resolved so
       // whitelistJids is populated, and before the early return below, so it
@@ -384,6 +385,7 @@ async function main(): Promise<void> {
     }
     logger.info('shutting down');
     healthMonitor.stop();
+    reactor?.stop();
 
     // Bounded, not unbounded: race drain.stop() against a timeout so a slow
     // batch can't hang shutdown forever. `.unref()` the timer so it can never

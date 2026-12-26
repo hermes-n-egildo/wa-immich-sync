@@ -75,7 +75,15 @@ export class OutboxStore {
     `);
   }
 
-  enqueue(item: NewOutboxItem): void {
+  /** `alongside` runs in the same transaction, for writes that must land with the row. */
+  enqueue(item: NewOutboxItem, alongside?: () => void): void {
+    this.db.transaction(() => {
+      this.insert(item);
+      alongside?.();
+    })();
+  }
+
+  private insert(item: NewOutboxItem): void {
     this.db
       .prepare(
         // ON CONFLICT rather than OR IGNORE: re-enqueuing a known message is a

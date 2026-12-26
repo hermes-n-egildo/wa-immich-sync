@@ -38,7 +38,10 @@ export interface IngestDeps {
    * callback so ingest keeps knowing nothing about WhatsApp alerting.
    */
   onCaptureFailed?: (info: { messageId: string; groupJid: string; error: string }) => void;
-  /** Remember a queued message so it can be reacted to once Immich has it. */
+  /**
+   * Remember a queued message so its progress can be shown as a reaction. Runs
+   * in the transaction that queues the media, so a crash cannot separate them.
+   */
   trackReaction?: (messageId: string, key: WAMessageKey) => void;
 }
 
@@ -49,7 +52,7 @@ export type IngestOutcome =
   | 'queued'
   | 'error';
 
-type IngestSock = Pick<WASocket, 'updateMediaMessage' | 'sendMessage'>;
+type IngestSock = Pick<WASocket, 'updateMediaMessage'>;
 
 /**
  * Capture a WhatsApp message: whitelist, dedup, extract, write bytes to disk,
@@ -140,16 +143,29 @@ export function createIngest(deps: IngestDeps) {
           ),
       });
       try {
-        deps.outbox.enqueue({
-          messageId: item.messageId,
-          groupJid: item.groupJid,
-          albumName: albumNameFor(group),
-          filePath,
-          fileName: item.fileName,
-          mimeType: item.mimeType,
-          capturedAt: item.timestamp.getTime(),
-          createdAt: Date.now(),
-        });
+        deps.outbox.enqueue(
+          {
+            messageId: item.messageId,
+            groupJid: item.groupJid,
+            albumName: albumNameFor(group),
+            filePath,
+            fileName: item.fileName,
+            mimeType: item.mimeType,
+            capturedAt: item.timestamp.getTime(),
+            createdAt: Date.now(),
+          },
+          () => {
+            // Reactions are cosmetic: failing to record one must not lose the media.
+            try {
+              deps.trackReaction?.(item.messageId, m.key);
+            } catch (err) {
+              deps.logger.warn(
+                { messageId: item.messageId, err: err instanceof Error ? err.message : String(err) },
+                'could not record the pending reaction',
+              );
+            }
+          },
+        );
       } catch (err) {
         // The row never landed, so nothing will ever reference these bytes.
         // Drop them now rather than leaving an orphan for the startup sweep —
@@ -181,29 +197,6 @@ export function createIngest(deps: IngestDeps) {
         );
       }
       return 'error';
-    }
-
-    // Reactions are cosmetic from here on: the media is already durable, so a
-    // failure is logged and never changes the outcome.
-    const reactionFailed = (err: unknown): void =>
-      deps.logger.warn(
-        { messageId: item.messageId, err: err instanceof Error ? err.message : String(err) },
-        'reaction failed',
-      );
-    if (m.key) {
-      try {
-        deps.trackReaction?.(item.messageId, m.key);
-      } catch (err) {
-        reactionFailed(err);
-      }
-      // This one means "captured safely", not "already in Immich". Not awaited:
-      // a send can hang on a half-open socket, and messages are processed one
-      // after another, so waiting would hold up capturing the next photo.
-      if (deps.config.reactionEmoji) {
-        void sock
-          .sendMessage(jid, { react: { text: deps.config.reactionEmoji, key: m.key } })
-          .catch(reactionFailed);
-      }
     }
 
     return 'queued';
