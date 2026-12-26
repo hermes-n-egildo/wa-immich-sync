@@ -80,7 +80,7 @@ export into the backfill group.
 
 ## Prerequisites
 
-- Node.js **≥ 22** (uses built-in `fetch`/`FormData` and `process.loadEnvFile`)
+- Node.js **22.12+** or **24** (uses built-in `fetch`/`FormData` and `process.loadEnvFile`)
 - A running Immich server and an **API key** (Immich → Account Settings → API Keys).
   The key needs `asset.upload`, `album.read`, `album.create`, `albumAsset.create` (or full access).
 - A WhatsApp account with a free linked-device slot (WhatsApp allows ~4)
