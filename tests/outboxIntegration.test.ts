@@ -16,7 +16,6 @@ const config: AppConfig = {
   mediaTypes: ['image', 'video'],
   backfill: false,
   albumMode: 'per-group',
-  backfillGroupName: 'wa-immich-backfill',
 };
 
 const msg = () =>

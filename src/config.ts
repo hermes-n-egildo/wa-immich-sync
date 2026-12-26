@@ -41,7 +41,10 @@ const appConfigSchema = z.object({
   backfill: z.boolean(),
   albumMode: z.enum(['per-group', 'single', 'none']),
   singleAlbumName: z.string().optional(),
-  backfillGroupName: z.string().min(1),
+  backfillGroupJid: z
+    .string()
+    .regex(/^\d+(-\d+)?@g\.us$/, 'BACKFILL_GROUP_JID must be an exact group jid (...@g.us), not a name')
+    .optional(),
   reactionEmoji: z.string().min(1).optional(),
 });
 
@@ -54,7 +57,7 @@ export function loadConfig(): AppConfig {
     backfill: parseBool(process.env.BACKFILL, true),
     albumMode: process.env.ALBUM_MODE?.trim() || 'per-group',
     singleAlbumName: process.env.SINGLE_ALBUM_NAME?.trim() || undefined,
-    backfillGroupName: process.env.BACKFILL_GROUP_NAME?.trim() || 'wa-immich-backfill',
+    backfillGroupJid: process.env.BACKFILL_GROUP_JID?.trim() || undefined,
     reactionEmoji: process.env.SYNC_REACTION_EMOJI?.trim() || undefined,
   });
 }

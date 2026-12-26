@@ -80,7 +80,7 @@ export into the backfill group.
 
 ## Prerequisites
 
-- Node.js **≥ 22** (uses built-in `fetch`/`FormData` and `process.loadEnvFile`)
+- Node.js **22.12+** or **24** (uses built-in `fetch`/`FormData` and `process.loadEnvFile`)
 - A running Immich server and an **API key** (Immich → Account Settings → API Keys).
   The key needs `asset.upload`, `album.read`, `album.create`, `albumAsset.create` (or full access).
 - A WhatsApp account with a free linked-device slot (WhatsApp allows ~4)
@@ -132,7 +132,7 @@ All configuration is via environment variables (see `.env.example`):
 | `IMMICH_URL` | ✓ | — | Immich base URL |
 | `IMMICH_API_KEY` | ✓ | — | Immich API key |
 | `WHITELIST_GROUPS` | ✓ | — | Comma-separated group **names or JIDs** to sync |
-| `BACKFILL_GROUP_NAME` | | `wa-immich-backfill` | Group whose `.zip` uploads get imported |
+| `BACKFILL_GROUP_JID` | | off | Exact JID (`...@g.us`) of the group whose `.zip` uploads get imported |
 | `ALBUM_MODE` | | `per-group` | `per-group` \| `single` \| `none` |
 | `SINGLE_ALBUM_NAME` | | `WhatsApp` | Album name when `ALBUM_MODE=single` |
 | `MEDIA_TYPES` | | `image,video` | Subset of `image,video` |
@@ -159,7 +159,8 @@ All configuration is via environment variables (see `.env.example`):
 **Whitelist by name or JID.** Each `WHITELIST_GROUPS` entry is matched by group name, or treated
 as an exact JID if it contains `@g.us`. If a name matches **multiple** groups, all of them are
 synced and a warning is logged — use a JID to target exactly one. A JID is also stable if the
-group is later renamed.
+group is later renamed. **Prefer JIDs:** names are chosen by whoever creates a group, so anyone who
+adds the bot to a group with a whitelisted name gets that group synced too.
 
 ## Backfill (older media)
 
@@ -169,7 +170,9 @@ membership cannot be pulled through the live connection at all. Two reliable opt
 
 ### Option A — drop a chat export into the backfill group (recommended)
 
-1. Create a group named `wa-immich-backfill` (or your `BACKFILL_GROUP_NAME`) and add the bot.
+1. Create a group, add the bot, run `npm run list-groups`, set `BACKFILL_GROUP_JID` to the group's
+   JID and restart. Everyone in that group can import into Immich, so keep it to people you trust.
+   (`BACKFILL_GROUP_NAME` from earlier versions is ignored: a name does not identify a group.)
 2. On a phone that **has** the photos: WhatsApp → the source chat → **Export chat → Attach Media**.
 3. Send the resulting `.zip` into the backfill group **as a Document** (not as photos — documents
    are not recompressed, so original files and dates are preserved). Optionally set the message

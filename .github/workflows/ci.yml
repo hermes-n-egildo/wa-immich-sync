@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Weekly, so new advisories surface even when nothing changes.
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      # Baileys pins libsignal as a git+ssh dependency; runners have no SSH key.
+      - run: git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm audit --omit=dev --audit-level=high
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build -t wa-immich-sync:ci .
+      - name: Native sqlite binding works in the image
+        run: docker run --rm --user 1000:1000 wa-immich-sync:ci node -e "new (require('better-sqlite3'))(':memory:').exec('select 1')"
+      # Resolves every runtime import, then stops at config validation because no
+      # environment is set.
+      - name: Image starts and rejects missing configuration
+        run: |
+          out=$(docker run --rm --user 1000:1000 wa-immich-sync:ci 2>&1) && { echo "$out"; exit 1; }
+          echo "$out"
+          grep -q 'WHITELIST_GROUPS must list at least one group' <<<"$out"

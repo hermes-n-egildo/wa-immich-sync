@@ -7,7 +7,6 @@ const config: AppConfig = {
   mediaTypes: ['image', 'video'],
   backfill: true,
   albumMode: 'per-group',
-  backfillGroupName: 'wa-immich-backfill',
 };
 
 const sock = { updateMediaMessage: vi.fn() } as never;
