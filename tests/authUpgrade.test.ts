@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -13,7 +13,7 @@ import makeWASocket, {
   type SignalKeyStore,
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
-import { UPGRADE_MARKER, upgradeAuthDir } from '../src/wa/authUpgrade.ts';
+import { prepareAuthDir, UPGRADE_MARKER } from '../src/wa/authUpgrade.ts';
 import fixture from './fixtures/baileys6-sender-keys.json' with { type: 'json' };
 import { silentWaServer } from './helpers/silentWaServer.ts';
 
@@ -55,13 +55,13 @@ describe('received group keys', () => {
   ])('lets Baileys 7 decrypt a $kind message with a key saved by 6.7.23', async ({ saved, author }) => {
     const dir = authDir({ [saved.fileName]: saved.content });
     await expect(decryptQueued(dir, author, saved.queuedCiphertext)).rejects.toMatchObject({ code: 'NO_SESSION' });
-    expect(await upgradeAuthDir(dir)).toBe(true);
+    expect(await prepareAuthDir(dir)).toMatchObject({ upgraded: true });
     expect(await decryptQueued(dir, author, saved.queuedCiphertext)).toBe('queued photo');
   });
 
   it.each(['', '.bak'])('keeps the key 7.x already has (as "<key>%s")', async (suffix) => {
     const dir = authDir({ [fixture.lid.fileName]: '"old"', [`${LID_COPY}${suffix}`]: '"new"' });
-    await upgradeAuthDir(dir);
+    await prepareAuthDir(dir);
     const { state } = await useMultiFileAuthState(dir);
     const id = `${GROUP}::900000000002_1::3`;
     expect(await state.keys.get('sender-key', [id])).toEqual({ [id]: 'new' });
@@ -72,7 +72,7 @@ describe('received group keys', () => {
       [fixture.lid.fileName]: fixture.lid.content,
       [`${LID_COPY}.tmp`]: fixture.lid.content.slice(0, 40),
     });
-    await upgradeAuthDir(dir);
+    await prepareAuthDir(dir);
     expect(await decryptQueued(dir, '900000000002:3@lid', fixture.lid.queuedCiphertext)).toBe('queued photo');
     expect(existsSync(join(dir, `${LID_COPY}.tmp`))).toBe(false);
   });
@@ -81,7 +81,7 @@ describe('received group keys', () => {
     const author = '15550000002:1@s.whatsapp.net';
     const damaged = `sender-key-${GROUP}--15550000002--1.json`;
     const dir = authDir({ [damaged]: fixture.lid.content.slice(0, 40) });
-    await upgradeAuthDir(dir);
+    await prepareAuthDir(dir);
     expect(existsSync(join(dir, `${damaged}.damaged`))).toBe(true);
 
     const sender = repository((await useMultiFileAuthState(authDir())).state);
@@ -95,9 +95,37 @@ describe('received group keys', () => {
     expect(Buffer.from(plain).toString()).toBe('new photo');
   });
 
+  it.each([
+    { left: 'file', damaged: ['json'] },
+    { left: 'backup', damaged: ['json.bak'] },
+    { left: 'file and backup', damaged: ['json', 'json.bak'] },
+  ])('uses the 6.x key when only a damaged 7.x $left exists', async ({ damaged }) => {
+    const target = LID_COPY.replace(/json$/, '');
+    const dir = authDir({
+      [fixture.lid.fileName]: fixture.lid.content,
+      ...Object.fromEntries(damaged.map((ext) => [target + ext, '{"a'])),
+    });
+    expect(await prepareAuthDir(dir)).toEqual({ upgraded: true, damaged: damaged.length });
+    expect(await decryptQueued(dir, '900000000002:3@lid', fixture.lid.queuedCiphertext)).toBe('queued photo');
+  });
+
+  it('keeps a good 7.x backup of a damaged key', async () => {
+    const dir = authDir({ [fixture.lid.fileName]: '"old"', [LID_COPY]: '{"a', [`${LID_COPY}.bak`]: '"new"' });
+    await prepareAuthDir(dir);
+    const { state } = await useMultiFileAuthState(dir);
+    const id = `${GROUP}::900000000002_1::3`;
+    expect(await state.keys.get('sender-key', [id])).toEqual({ [id]: 'new' });
+  });
+
+  it('sets aside files damaged after the upgrade too', async () => {
+    const dir = authDir({ [UPGRADE_MARKER]: '', 'session-1.0.json': '', 'session-2.0.json': '{}' });
+    expect(await prepareAuthDir(dir)).toEqual({ upgraded: false, damaged: 1 });
+    expect(readdirSync(dir).sort()).toEqual([UPGRADE_MARKER, 'session-1.0.json.damaged', 'session-2.0.json']);
+  });
+
   it('sets aside any other damaged file, but never creds.json', async () => {
     const dir = authDir({ 'session-1.0.json': '{"a', 'creds.json': '{"a' });
-    await upgradeAuthDir(dir);
+    await prepareAuthDir(dir);
     expect(readdirSync(dir).sort()).toEqual([UPGRADE_MARKER, 'creds.json', 'session-1.0.json.damaged'].sort());
   });
 });
@@ -112,7 +140,7 @@ describe('our own group key', () => {
       [`sender-key-memory-${GROUP}.json`]: memory,
       [`sender-key-memory-${GROUP}.json.bak`]: memory,
     });
-    await upgradeAuthDir(dir);
+    await prepareAuthDir(dir);
 
     const { state } = await useMultiFileAuthState(dir);
     state.creds.me = me;
@@ -170,22 +198,22 @@ describe('our own group key', () => {
   });
 });
 
-describe('upgradeAuthDir', () => {
+describe('prepareAuthDir', () => {
   it('runs once, leaving later 7.x data alone', async () => {
     const dir = authDir({ [fixture.lid.fileName]: fixture.lid.content });
-    expect(await upgradeAuthDir(dir)).toBe(true);
+    expect(await prepareAuthDir(dir)).toMatchObject({ upgraded: true });
     const memory = join(dir, `sender-key-memory-${GROUP}.json`);
     writeFileSync(memory, '{}');
-    expect(await upgradeAuthDir(dir)).toBe(false);
+    expect(await prepareAuthDir(dir)).toMatchObject({ upgraded: false });
     expect(readFileSync(memory, 'utf8')).toBe('{}');
   });
 
   it('touches nothing else, and accepts a directory that does not exist yet', async () => {
     const files = { 'creds.json': '{}', 'session-1.0.json': '{}' };
     const dir = authDir(files);
-    await upgradeAuthDir(dir);
+    await prepareAuthDir(dir);
     expect(readdirSync(dir).sort()).toEqual([UPGRADE_MARKER, ...Object.keys(files)].sort());
-    expect(await upgradeAuthDir(join(dir, 'new'))).toBe(true);
+    expect(await prepareAuthDir(join(dir, 'new'))).toMatchObject({ upgraded: true });
   });
 
   it('leaves no record of who has our group key when a later step fails', async () => {
@@ -193,18 +221,32 @@ describe('upgradeAuthDir', () => {
     const dir = authDir(Object.fromEntries([...groups, ...groups.map((n) => `${n}.bak`)].map((n) => [n, '{}'])));
     mkdirSync(join(dir, 'app-state.json'));
     mkdirSync(join(dir, 'session.json'));
-    await expect(upgradeAuthDir(dir)).rejects.toMatchObject({ code: 'EISDIR' });
+    await expect(prepareAuthDir(dir)).rejects.toMatchObject({ code: 'EISDIR' });
     // No marker either, so the next start tries again.
-    expect(readdirSync(dir).sort()).toEqual(['app-state.json', 'session.json']);
+    expect(readdirSync(dir).sort()).toEqual(['app-state.json', 'baileys-7-upgrade-started', 'session.json']);
+  });
+
+  it('keeps what 7.x recorded between a failed upgrade and the next attempt', async () => {
+    const memory = `sender-key-memory-${GROUP}.json`;
+    const dir = authDir({ [fixture.lid.fileName]: fixture.lid.content, [memory]: '{"old":true}' });
+    mkdirSync(join(dir, `${LID_COPY}.tmp`));
+    await expect(prepareAuthDir(dir)).rejects.toMatchObject({ code: 'EISDIR' });
+    expect(existsSync(join(dir, memory))).toBe(false);
+
+    writeFileSync(join(dir, memory), '{"new":true}');
+    rmSync(join(dir, `${LID_COPY}.tmp`), { recursive: true });
+    expect(await prepareAuthDir(dir)).toMatchObject({ upgraded: true });
+    expect(readFileSync(join(dir, memory), 'utf8')).toBe('{"new":true}');
+    expect(readdirSync(dir).sort()).toEqual([UPGRADE_MARKER, fixture.lid.fileName, LID_COPY, memory].sort());
   });
 
   // Root ignores directory permissions.
   it.skipIf(process.getuid?.() === 0)('is retried after a failure', async () => {
     const dir = authDir({ [fixture.lid.fileName]: fixture.lid.content });
     chmodSync(dir, 0o555);
-    await expect(upgradeAuthDir(dir)).rejects.toMatchObject({ code: 'EACCES' });
+    await expect(prepareAuthDir(dir)).rejects.toMatchObject({ code: 'EACCES' });
     chmodSync(dir, 0o755);
-    expect(await upgradeAuthDir(dir)).toBe(true);
+    expect(await prepareAuthDir(dir)).toMatchObject({ upgraded: true });
     expect(existsSync(join(dir, LID_COPY))).toBe(true);
   });
 });

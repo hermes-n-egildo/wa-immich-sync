@@ -106,6 +106,10 @@ npm run pair
 Scan the QR: **WhatsApp → Linked Devices → Link a device**. Auth is saved under `data/auth/`.
 Press `Ctrl+C` once connected.
 
+This step does not ask WhatsApp for older messages, and drops those that arrive while it runs. To
+get the most from `BACKFILL=true`, skip it if you already know your group names or JIDs: start the
+daemon (step 3) and scan the QR in its log instead.
+
 ### 2. Find your group names
 
 ```bash
@@ -137,7 +141,7 @@ All configuration is via environment variables (see `.env.example`):
 | `ALBUM_MODE` | | `per-group` | `per-group` \| `single` \| `none` |
 | `SINGLE_ALBUM_NAME` | | `WhatsApp` | Album name when `ALBUM_MODE=single` |
 | `MEDIA_TYPES` | | `image,video` | Subset of `image,video` |
-| `BACKFILL` | | `true` | Request WhatsApp history sync on link |
+| `BACKFILL` | | `true` | Page back through older messages, and request WhatsApp's full history when the daemon itself is paired (not `npm run pair`) |
 | `SYNC_REACTION_EMOJI` | | off | Reaction added once a photo or video is saved on this machine and queued for upload, e.g. `⏳`. See [Progress reactions](#progress-reactions) |
 | `STORED_REACTION_EMOJI` | | off | Reaction that replaces it once the file is in Immich and in its album, e.g. `✅` |
 | `WA_AUTH_DIR` | | `./data/auth` | Where Baileys stores auth. Use a directory for nothing else |
@@ -258,8 +262,13 @@ WhatsApp's encryption keys move on with every message, so with an old copy the d
 to read new media, and group members unable to read its messages. Any such copy still grants access
 to the linked account: store it as a credential and delete it.
 
+If a login file is damaged, for example by a power loss, the next start renames it to `.damaged` and
+WhatsApp exchanges that key again. Damaged credentials (`creds.json`) are restored from their backup;
+without a good one, the daemon stops.
+
 Files the daemon creates are readable only by the user it runs as, and at startup it removes other
-users' access to `WA_AUTH_DIR`.
+users' access to `WA_AUTH_DIR`. Other files from an earlier version, such as the dedup database,
+keep their permissions.
 
 ## Scripts
 

@@ -31,7 +31,8 @@ vi.mock('@whiskeysockets/baileys', () => ({
 // Real file I/O does not advance with fake timers; covered by its own test.
 vi.mock('../src/wa/authUpgrade.ts', () => ({
   restrictAccess: vi.fn(async () => {}),
-  upgradeAuthDir: vi.fn(async () => false),
+  prepareAuthDir: vi.fn(async () => ({ upgraded: false, damaged: 0 })),
+  assertUsableCreds: vi.fn(async () => {}),
 }));
 
 interface FakeSock {

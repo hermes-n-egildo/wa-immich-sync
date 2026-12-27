@@ -1,8 +1,8 @@
-import { createHash, randomBytes } from 'node:crypto';
-import { createServer } from 'node:http';
+import { randomBytes } from 'node:crypto';
 import { afterEach, expect, it } from 'vitest';
 import makeWASocket, { initAuthCreds, type WASocket } from '@whiskeysockets/baileys';
 import pino from 'pino';
+import { silentWaServer } from './helpers/silentWaServer.ts';
 
 /**
  * Drives the real Baileys receive path, no mocks. When a group message cannot
@@ -21,24 +21,6 @@ afterEach(() => {
   for (const fn of cleanups.splice(0).reverse()) fn();
 });
 
-/** Accepts the WebSocket upgrade, then never answers: every query times out. */
-async function silentServer(): Promise<string> {
-  const server = createServer();
-  server.on('upgrade', (req, socket) => {
-    socket.on('error', () => {});
-    cleanups.push(() => socket.destroy());
-    const accept = createHash('sha1')
-      .update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
-      .digest('base64');
-    socket.write(
-      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
-    );
-  });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  cleanups.push(() => server.close());
-  return `ws://127.0.0.1:${(server.address() as { port: number }).port}`;
-}
-
 it('survives a failed phone request for an undecryptable message and still asks the author to resend', async () => {
   process.on('unhandledRejection', onRejection);
   const logs: string[] = [];
@@ -52,8 +34,11 @@ it('survives a failed phone request for an undecryptable message and still asks 
     deviceSignature: randomBytes(64),
   };
 
+  // Never answers, so every query times out.
+  const server = await silentWaServer();
+  cleanups.push(server.close);
   const sock: WASocket = makeWASocket({
-    waWebSocketUrl: await silentServer(),
+    waWebSocketUrl: server.url,
     auth: {
       creds,
       keys: {
@@ -66,7 +51,7 @@ it('survives a failed phone request for an undecryptable message and still asks 
       },
     },
     defaultQueryTimeoutMs: 200,
-    logger: pino({ level: 'debug' }, { write: (line: string) => void logs.push(line) }),
+    logger: pino({ level: 'trace' }, { write: (line: string) => void logs.push(line) }),
   });
   cleanups.push(() => sock.end(undefined));
   await expect.poll(() => sock.ws.isOpen, { timeout: 2_000 }).toBe(true);
@@ -94,5 +79,14 @@ it('survives a failed phone request for an undecryptable message and still asks 
     .toBe(true);
 
   expect(rejections).toEqual([]);
-  expect(logged('sent retry receipt')).toBe(true);
+  const receipts = logs
+    .map((line) => JSON.parse(line) as { msg: string; xml?: string })
+    .filter(({ msg, xml }) => msg === 'xml send' && xml?.startsWith('<receipt'))
+    .map(({ xml }) => xml!.replaceAll("'", '"'));
+  expect(receipts).toHaveLength(1);
+  const [receipt] = receipts;
+  expect(receipt).toMatch(/^<receipt [^>]*type="retry"/);
+  expect(receipt).toMatch(/^<receipt [^>]*to="120363000000000000@g\.us"/);
+  expect(receipt).toMatch(/^<receipt [^>]*participant="900000000002@lid"/);
+  expect(receipt).toMatch(/<retry [^>]*id="TESTUNDECRYPTABLE"/);
 }, 20_000);

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import AdmZip from 'adm-zip';
@@ -123,4 +123,16 @@ describe('zip backfill authorization', () => {
     vi.stubEnv('BACKFILL_GROUP_NAME', BACKFILL_NAME);
     expect(await deliverZip([{ id: IMPOSTOR, subject: BACKFILL_NAME }], IMPOSTOR)).toEqual(NOTHING);
   });
+});
+
+it('keeps the database and the outbox private from the moment they are created', async () => {
+  const umask = process.umask(0o022);
+  try {
+    vi.stubEnv('BACKFILL_GROUP_JID', APPROVED);
+    await deliverZip([{ id: APPROVED, subject: 'Any name' }], APPROVED);
+    const mode = (path: string) => (statSync(path).mode & 0o777).toString(8);
+    expect([dbPath, `${dbPath}-wal`, join(dir, 'outbox')].map(mode)).toEqual(['600', '600', '700']);
+  } finally {
+    process.umask(umask);
+  }
 });

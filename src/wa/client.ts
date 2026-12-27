@@ -1,8 +1,10 @@
 import makeWASocket, {
+  AuthFileCorruptError,
   DisconnectReason,
   fetchLatestBaileysVersion,
   proto,
   useMultiFileAuthState,
+  type SignalKeyStore,
   type WAMessage,
   type WASocket,
 } from '@whiskeysockets/baileys';
@@ -11,7 +13,7 @@ import qrcode from 'qrcode-terminal';
 import type { Logger } from '../logger.ts';
 import { startStallWatchdog } from '../util/stallWatchdog.ts';
 import { backoffDelayMs } from '../util/backoff.ts';
-import { restrictAccess, upgradeAuthDir } from './authUpgrade.ts';
+import { assertUsableCreds, prepareAuthDir, restrictAccess } from './authUpgrade.ts';
 
 /**
  * A healthy Baileys link exchanges keepalive frames every ~30s. Total inbound
@@ -86,7 +88,8 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
   let reconnectAttempt = opts.reconnectAttempt ?? 0;
 
   // Baileys creates its login files with the default mode, which would leave
-  // them readable by every user on the host.
+  // them readable by every user on the host. The daemon has already done this;
+  // the pairing and group listing scripts have not.
   process.umask(0o077);
 
   // Only on the first start: on a reconnect the old socket may still be writing.
@@ -97,24 +100,41 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
       opts.logger.warn({ err: (err as Error).message }, 'other users may be able to read the login data');
     }
     try {
-      if (await upgradeAuthDir(opts.authDir)) opts.logger.info('login data upgraded for Baileys 7');
+      const { upgraded, damaged } = await prepareAuthDir(opts.authDir);
+      if (damaged > 0) {
+        opts.logger.warn({ damaged }, 'set aside damaged login files; they are restored from a backup or exchanged again');
+      }
+      if (upgraded) opts.logger.info('login data upgraded for Baileys 7');
     } catch (err) {
       // Without it, senders are asked to resend; not a reason to stay offline.
       // The next start tries again.
-      opts.logger.warn({ err: (err as Error).message }, 'could not finish upgrading the login data');
+      opts.logger.warn({ err: (err as Error).message }, 'could not finish preparing the login data');
     }
   }
 
-  const { state, saveCreds } = await useMultiFileAuthState(opts.authDir).catch(
-    (err: NodeJS.ErrnoException) => {
+  const { state, saveCreds } = await assertUsableCreds(opts.authDir)
+    .then(() => useMultiFileAuthState(opts.authDir))
+    .catch((err: NodeJS.ErrnoException) => {
       // Not the original error: for a damaged file it quotes part of the content,
       // which would put a piece of the login secrets in the log.
       throw new Error(
         `cannot read the WhatsApp login data in ${opts.authDir} (${err.code ?? err.name}); ` +
           'if it is damaged, delete the directory and run `npm run pair` again',
       );
+    });
+  // The same for keys, which are read as they are needed: Baileys logs those
+  // errors itself.
+  const keys: SignalKeyStore = {
+    ...state.keys,
+    get: async (type, ids) => {
+      try {
+        return await state.keys.get(type, ids);
+      } catch (err) {
+        if (!(err instanceof AuthFileCorruptError)) throw err;
+        throw new Error(`login data file ${err.path} is damaged; restart to set it aside`);
+      }
     },
-  );
+  };
   // Keep Baileys' own logging quiet; our app logger handles the useful events.
   const waLogger = pino({ level: 'warn' });
 
@@ -124,7 +144,7 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
 
   const sock = makeWASocket({
     version,
-    auth: state,
+    auth: { ...state, keys },
     logger: waLogger,
     syncFullHistory: opts.syncFullHistory,
     // Baileys 7 drops FULL history unless told otherwise, even when it was

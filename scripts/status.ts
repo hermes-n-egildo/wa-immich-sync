@@ -15,6 +15,7 @@ import { lastCapturedByGroup } from '../src/sync/gapDetect.ts';
  * connection, so open it once and share it, same as src/index.ts and
  * scripts/import-export.ts.
  */
+process.umask(0o077); // as the daemon, in case this creates the database
 const db = openDb(getDedupDb());
 // DedupStore before OutboxStore: OutboxStore assumes the `synced` table
 // (created by DedupStore's constructor) already exists on this connection.
