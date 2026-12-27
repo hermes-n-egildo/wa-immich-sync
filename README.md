@@ -232,15 +232,18 @@ WhatsApp's encryption keys move on with every message, so with an old copy the d
 to read new media, and group members unable to read its messages. Any such copy still grants access
 to the linked account: store it as a credential and delete it.
 
-If a login file is damaged, for example by a power loss, the next start or reconnect renames it to
-`.damaged` and uses its backup, or WhatsApp exchanges that key again. Damaged credentials
-(`creds.json`) are restored from their backup, or from a save that was interrupted right after
-pairing. Without a good copy the daemon does not start; if it is already running, it keeps uploading
-what it has and the health check reports the lost link.
+If a login file is damaged, for example by a power loss, or the daemon may not read it, the next
+start or reconnect renames it to `.damaged` and uses its backup, or WhatsApp exchanges that key
+again. Credentials (`creds.json`) are restored from their backup, or from a save that was interrupted
+right after pairing. Without a good copy, or when the login data cannot be converted or repaired, the
+daemon does not connect, and WhatsApp keeps new messages for it. It then does not start; if it is
+already running, it keeps trying and uploading what it has, and the health check reports the lost
+link.
 
 Files the daemon creates are readable only by the user it runs as, and at startup it removes other
 users' access to `WA_AUTH_DIR`, `OUTBOX_DIR` and the dedup database. It cannot do that for files that
 belong to another user, or on a mount without permissions; it then logs a warning and carries on.
+In a `WA_AUTH_DIR` it cannot make private, it makes each login file private right after saving it.
 Other files from an earlier version keep their permissions.
 
 ## Scripts

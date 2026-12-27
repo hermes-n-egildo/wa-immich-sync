@@ -17,9 +17,6 @@ import pino from 'pino';
 /** Present once the upgrade is complete. Not `.json`, so Baileys ignores it. */
 export const UPGRADE_MARKER = 'baileys-7-upgrade-done';
 
-/** Present while an upgrade is past its first step but not complete. */
-const FORGOTTEN_MARKER = 'baileys-7-upgrade-started';
-
 /** `sender-key-<group>--<user>--<device>.json`, as written by Baileys 6.x. */
 const LEGACY_SENDER_KEY = /^(sender-key-.+@g\.us--\d+)--(\d+)\.json$/;
 
@@ -27,79 +24,57 @@ const LEGACY_SENDER_KEY = /^(sender-key-.+@g\.us--\d+)--(\d+)\.json$/;
 const HOSTED_DEVICE = '99';
 
 /**
- * Get login data ready for Baileys 7: set damaged files aside, and the first time
- * convert what 6.x saved. Must run before Baileys opens the directory, with no
- * earlier connection still writing to it. If interrupted, the next call continues.
+ * Get login data ready for Baileys 7: remove records it must not rely on, set
+ * damaged files aside, and the first time convert what 6.x saved. Must run before
+ * Baileys opens the directory, with no earlier connection still writing to it and
+ * after recoverCreds. If interrupted or failed, the next call continues.
  */
 export async function prepareAuthDir(authDir: string): Promise<{ upgraded: boolean; damaged: string[] }> {
   await mkdir(authDir, { recursive: true, mode: 0o700 });
-  const marker = join(authDir, UPGRADE_MARKER);
-  const upgraded = !existsSync(marker);
-  // First, so that nothing failing below can leave these for 7.x to trust.
-  if (upgraded) await forgetWhoHasOurKeys(authDir);
+  await forgetWhoHasOurKeys(authDir);
   // Before copying, so that a damaged 7.x key cannot pass for a newer one.
   const damaged = await setAsideDamaged(authDir);
+  const marker = join(authDir, UPGRADE_MARKER);
+  const upgraded = !existsSync(marker);
   if (upgraded) {
     await copyReceivedKeys(authDir);
     await writeFile(marker, '', { flush: true });
-    await rm(join(authDir, FORGOTTEN_MARKER));
   }
   return { upgraded, damaged };
 }
 
 /**
- * Whether the records described below are gone, so that Baileys may open the
- * directory even if the rest of the upgrade failed. Before that, 7.x could add
- * its own records, which the next attempt would delete.
- */
-export function oldRecordsForgotten(authDir: string): boolean {
-  return [FORGOTTEN_MARKER, UPGRADE_MARKER].some((name) => existsSync(join(authDir, name)));
-}
-
-/**
- * Our own group key: 7.x creates a new one for LID groups, but would trust 6.x's
- * record that members already have it and not send it, leaving them unable to
- * read our messages. Without the record, the next message carries the key.
- *
- * Marked as done on its own, because the daemon goes online even if a later step
- * fails, and the next attempt must not remove what 7.x has recorded by then.
+ * Our own group keys: Baileys sends one only to members not on record as having
+ * it. If the key is lost or damaged, or was saved by 6.x under a name 7.x does not
+ * use, it creates a new one but still trusts the record, and members cannot read
+ * our messages. Without the record, the next message carries the key; for members
+ * who have it already, that changes nothing.
  */
 async function forgetWhoHasOurKeys(authDir: string): Promise<void> {
-  const marker = join(authDir, FORGOTTEN_MARKER);
-  if (existsSync(marker)) return;
   for (const name of await readdir(authDir)) {
     // Includes `.bak` files, which 7.x would otherwise restore.
     if (name.startsWith('sender-key-memory-')) await rm(join(authDir, name));
   }
-  await writeFile(marker, '', { flush: true });
 }
 
 /**
  * Rename damaged files to `.damaged` and return their names. A crash or
  * power loss can leave half a file. 6.x treated one as missing; 7.x fails on it
  * every time, while it replaces a missing one. One that is valid JSON but not a
- * key hides a good backup, and would replace it at the next save. For the
+ * key hides a good backup, and would replace it at the next save. One that may not
+ * be read fails every time too. A `.tmp` is left by an interrupted save and never
+ * read, but one of another user would make every later save fail. For the
  * credentials, see recoverCreds.
- *
- * If a group key was our own, 7.x creates a new one, but sends it only to
- * members not on record as having it. So that record goes too, and first: a
- * crash in between must not leave it behind. For someone else's key this only
- * sends ours once more.
  */
 async function setAsideDamaged(authDir: string): Promise<string[]> {
   const damaged: string[] = [];
   const isSenderKey = await senderKeyCheck();
   for (const name of await readdir(authDir)) {
-    if (!/\.json(\.bak)?$/.test(name) || name.startsWith('creds.json')) continue;
+    if (!/\.json(\.bak|\.tmp)?$/.test(name) || /^creds\.json(\.bak)?$/.test(name)) continue;
     const path = join(authDir, name);
-    // Missing by now if it was a record removed below.
-    if (!existsSync(path)) continue;
-    const content = await readJson(path);
-    const [, group] = /^sender-key-(?!memory-)(.+?)--/.exec(name) ?? [];
-    if (group ? await isSenderKey(content) : isKeyData(name, content)) continue;
-    if (group) {
-      const record = join(authDir, `sender-key-memory-${group}.json`);
-      for (const old of [record, `${record}.bak`]) await rm(old, { force: true });
+    if (!name.endsWith('.tmp')) {
+      const content = await readJson(path).catch(unlessForbidden);
+      if (name.startsWith('sender-key-') ? await isSenderKey(content) : isKeyData(name, content)) continue;
     }
     await rename(path, `${path}.damaged`);
     damaged.push(name);
@@ -110,18 +85,21 @@ async function setAsideDamaged(authDir: string): Promise<string[]> {
 /**
  * Set `creds.json` aside if there is something better: the next save would replace
  * its backup with the damaged file. Better means credentials when these are not, or
- * paired when these are not, since pairing is never undone in place. Otherwise it
- * stays, because an error is better than silently starting over as an unpaired
- * device. Returns whether other credentials are used now. No save may be in progress.
+ * paired when these are not or may not be read, since pairing is never undone in
+ * place. Otherwise it stays, because an error is better than silently starting over
+ * as an unpaired device. Returns whether other credentials are used now. No save
+ * may be in progress.
  *
  * Paired ones can also be in `.tmp`, when the first save after pairing was
  * interrupted. Baileys ignores and overwrites that file.
  */
 export async function recoverCreds(authDir: string): Promise<boolean> {
   const path = join(authDir, 'creds.json');
-  const current = await readJson(path);
-  if (isPaired(current)) return false;
   let failure: unknown;
+  const current = await readJson(path).catch((err: unknown) => {
+    unlessForbidden((failure = err));
+  });
+  if (isPaired(current)) return false;
   const readOther = (other: string): Promise<unknown> =>
     readJson(other).catch((err: unknown) => {
       failure ??= err;
@@ -179,7 +157,7 @@ export async function assertUsableCreds(authDir: string): Promise<void> {
  */
 async function publish(path: string, content: string): Promise<void> {
   if (existsSync(path) || existsSync(`${path}.bak`)) return;
-  await writeFile(`${path}.tmp`, content, { flush: true });
+  await writeFile(`${path}.tmp`, content, { flush: true, mode: 0o600 });
   await rename(`${path}.tmp`, path);
 }
 
@@ -245,9 +223,6 @@ async function senderKeyCheck(): Promise<(value: unknown) => Promise<boolean>> {
   return async (value) => {
     // Baileys takes anything else for a missing key, even if the backup is good.
     if (!(value instanceof Uint8Array || Array.isArray(value))) return false;
-    // Baileys accepts this and fills it with a new key, but if it was our own,
-    // members on record as having the old one would not get it.
-    if (isEmptyRecord(value)) return false;
     saved = value;
     return signal.processSenderKeyDistributionMessage({ item, authorJid: sender }).then(
       () => true,
@@ -256,13 +231,13 @@ async function senderKeyCheck(): Promise<(value: unknown) => Promise<boolean>> {
   };
 }
 
-/** Whether a saved group key has no keys in it, as after creating it was interrupted. */
-function isEmptyRecord(value: Uint8Array | unknown[]): boolean {
-  return Array.isArray(value) ? value.length === 0 : Buffer.from(value).toString().trim() === '[]';
-}
-
 function isBytes(data: unknown, length: number): boolean {
   return data instanceof Uint8Array && data.length === length;
+}
+
+/** Treat a file we may not read as damaged; other errors, such as too many open files, may pass. */
+function unlessForbidden(err: unknown): void {
+  if ((err as NodeJS.ErrnoException).code !== 'EACCES') throw err;
 }
 
 /** The content of a file as Baileys reads it, or undefined if it is missing or damaged. */

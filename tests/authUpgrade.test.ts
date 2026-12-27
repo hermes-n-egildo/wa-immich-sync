@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -162,6 +162,30 @@ describe('received group keys', () => {
     for (const name of readdirSync(dir).filter((n) => n.endsWith('.bak'))) expect(readFileSync(join(dir, name), 'utf8')).toBe(text);
   });
 
+  // Root can read everything.
+  it.skipIf(process.getuid?.() === 0)('sets aside keys it may not read, and what would block saving new ones', async () => {
+    const good = JSON.stringify(Buffer.from('session'), BufferJSON.replacer);
+    const dir = authDir({
+      [UPGRADE_MARKER]: '',
+      'session-1.0.json': good,
+      'session-1.0.json.bak': good,
+      'session-2.0.json.tmp': good,
+      [LID_COPY]: keyNumber(1),
+      [`${LID_COPY}.bak`]: keyNumber(2),
+    });
+    const unreadable = ['session-1.0.json', 'session-2.0.json.tmp', LID_COPY].sort();
+    for (const name of unreadable) chmodSync(join(dir, name), 0);
+    const { damaged } = await prepareAuthDir(dir);
+    expect(damaged.sort()).toEqual(unreadable);
+
+    const { state } = await useMultiFileAuthState(dir);
+    expect(await state.keys.get('session', ['1.0'])).toEqual({ '1.0': Buffer.from('session') });
+    const id = `${GROUP}::900000000002_1::3`;
+    expect(numberOf((await state.keys.get('sender-key', [id]))[id])).toBe(2);
+    await state.keys.set({ session: { '2.0': Buffer.of(1) } });
+    expect(await state.keys.get('session', ['2.0'])).toEqual({ '2.0': Buffer.of(1) });
+  });
+
   it('keeps every kind of data Baileys saves', async () => {
     const dir = authDir({ [UPGRADE_MARKER]: '' });
     const { state } = await useMultiFileAuthState(dir);
@@ -188,6 +212,7 @@ describe('received group keys', () => {
 
 describe('our own group key', () => {
   it.each<{ when: string; files: Record<string, string> }>([
+    { when: 'the key they already had is gone', files: { [UPGRADE_MARKER]: '' } },
     { when: '6.x had recorded them as already having it', files: { [fixture.own.fileName]: fixture.own.content } },
     {
       when: 'the key they already had was damaged later',
@@ -268,13 +293,14 @@ describe('our own group key', () => {
 });
 
 describe('prepareAuthDir', () => {
-  it('runs once, leaving later 7.x data alone', async () => {
+  it('converts once, but removes the record of who has our group key every time', async () => {
     const dir = authDir({ [fixture.lid.fileName]: fixture.lid.content });
-    expect(await prepareAuthDir(dir)).toMatchObject({ upgraded: true });
-    const memory = join(dir, `sender-key-memory-${GROUP}.json`);
-    writeFileSync(memory, '{}');
-    expect(await prepareAuthDir(dir)).toMatchObject({ upgraded: false });
-    expect(readFileSync(memory, 'utf8')).toBe('{}');
+    for (const upgraded of [true, false]) {
+      const memory = `sender-key-memory-${GROUP}.json`;
+      for (const name of [memory, `${memory}.bak`]) writeFileSync(join(dir, name), '{}');
+      expect(await prepareAuthDir(dir)).toEqual({ upgraded, damaged: [] });
+      expect(readdirSync(dir).sort()).toEqual([UPGRADE_MARKER, fixture.lid.fileName, LID_COPY].sort());
+    }
   });
 
   it('touches nothing else, and accepts a directory that does not exist yet', async () => {
@@ -292,21 +318,7 @@ describe('prepareAuthDir', () => {
     mkdirSync(join(dir, 'session.json'));
     await expect(prepareAuthDir(dir)).rejects.toMatchObject({ code: 'EISDIR' });
     // No marker either, so the next start tries again.
-    expect(readdirSync(dir).sort()).toEqual(['app-state.json', 'baileys-7-upgrade-started', 'session.json']);
-  });
-
-  it('keeps what 7.x recorded between a failed upgrade and the next attempt', async () => {
-    const memory = `sender-key-memory-${GROUP}.json`;
-    const dir = authDir({ [fixture.lid.fileName]: fixture.lid.content, [memory]: '{"old":true}' });
-    mkdirSync(join(dir, `${LID_COPY}.tmp`));
-    await expect(prepareAuthDir(dir)).rejects.toMatchObject({ code: 'EISDIR' });
-    expect(existsSync(join(dir, memory))).toBe(false);
-
-    writeFileSync(join(dir, memory), '{"new":true}');
-    rmSync(join(dir, `${LID_COPY}.tmp`), { recursive: true });
-    expect(await prepareAuthDir(dir)).toMatchObject({ upgraded: true });
-    expect(readFileSync(join(dir, memory), 'utf8')).toBe('{"new":true}');
-    expect(readdirSync(dir).sort()).toEqual([UPGRADE_MARKER, fixture.lid.fileName, LID_COPY, memory].sort());
+    expect(readdirSync(dir).sort()).toEqual(['app-state.json', 'session.json']);
   });
 
   // Root ignores directory permissions.

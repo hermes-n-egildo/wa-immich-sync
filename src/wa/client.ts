@@ -16,7 +16,7 @@ import type { Logger } from '../logger.ts';
 import { startStallWatchdog } from '../util/stallWatchdog.ts';
 import { backoffDelayMs } from '../util/backoff.ts';
 import { makeDirPrivate } from '../util/access.ts';
-import { assertUsableCreds, oldRecordsForgotten, prepareAuthDir, recoverCreds } from './authUpgrade.ts';
+import { assertUsableCreds, prepareAuthDir, recoverCreds } from './authUpgrade.ts';
 
 /**
  * A healthy Baileys link exchanges keepalive frames every ~30s. Total inbound
@@ -90,48 +90,27 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
   // the pairing and group listing scripts have not.
   process.umask(0o077);
 
-  if (!makeDirPrivate(opts.authDir)) {
+  const isPrivate = makeDirPrivate(opts.authDir);
+  if (!isPrivate) {
     opts.logger.warn(
       { authDir: opts.authDir },
       'other users may be able to access the login data; the user this runs as must own it',
     );
   }
-  try {
-    const { upgraded, damaged } = await prepareAuthDir(opts.authDir);
-    if (damaged.length > 0) {
-      opts.logger.warn({ damaged }, 'set aside damaged login files; they are restored from a backup or exchanged again');
-    }
-    if (upgraded) opts.logger.info('login data upgraded for Baileys 7');
-  } catch (err) {
-    if (!oldRecordsForgotten(opts.authDir)) {
-      throw new Error(
-        `cannot prepare the login data in ${opts.authDir} (${(err as NodeJS.ErrnoException).code}); ` +
-          'the directory must be writable and have free space',
-      );
-    }
-    // Without the rest, senders are asked to resend; not a reason to stay
-    // offline. The next start tries again.
-    opts.logger.warn({ err: (err as Error).message }, 'could not finish preparing the login data');
-  }
-
-  const { state, saveCreds } = await loadLogin(opts).catch((err: NodeJS.ErrnoException) => {
-    // Not the original error: for a damaged file it quotes part of the content,
-    // which would put a piece of the login secrets in the log.
-    const file = err.path ? basename(err.path) : 'the login data';
-    throw new Error(
-      err instanceof AuthFileCorruptError
-        ? `${file} in ${opts.authDir} is damaged and there is no good backup; ` +
-          'delete the directory and run `npm run pair` again'
-        : `cannot read ${file} in ${opts.authDir} (${err.code ?? err.name})`,
-    );
-  });
+  const { state, saveCreds } = await loadLogin(opts);
   // A connection can go on writing after it closed. The next one waits for writes
   // in progress and new ones are refused, or an old key could replace a newer one.
   // A message whose key was refused was not confirmed, so it is delivered again.
   let closed = false;
   const writes = new Set<Promise<void>>();
   const track = (write: Promise<void>): Promise<void> => {
-    const done = write.catch(() => {}).finally(() => writes.delete(done));
+    const done = write
+      .catch(() => {})
+      .finally(() => {
+        // Baileys cannot be told the mode of new files, and a default ACL overrides the umask.
+        if (!isPrivate) makeDirPrivate(opts.authDir);
+        writes.delete(done);
+      });
     writes.add(done);
     return write;
   };
@@ -286,11 +265,39 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
   return sock;
 }
 
-/** Read the saved login data, falling back to the backup of damaged credentials. */
+/**
+ * Read the saved login data, repairing and converting it first. If any of it
+ * fails, there is no connection, and WhatsApp keeps the messages: received
+ * without the keys, or with nowhere to save them, they could be lost.
+ */
 async function loadLogin({ authDir, logger }: WaClientOptions): ReturnType<typeof useMultiFileAuthState> {
-  if (await recoverCreds(authDir)) logger.warn('creds.json was damaged or not paired; restored it from another copy');
-  await assertUsableCreds(authDir);
-  return useMultiFileAuthState(authDir);
+  const unreadable = (err: NodeJS.ErrnoException): never => {
+    // Not the original error: for a damaged file it quotes part of the content,
+    // which would put a piece of the login secrets in the log.
+    const file = err.path ? basename(err.path) : 'the login data';
+    throw new Error(
+      err instanceof AuthFileCorruptError
+        ? `${file} in ${authDir} is damaged and there is no good backup; ` +
+          'delete the directory and run `npm run pair` again'
+        : `cannot read ${file} in ${authDir} (${err.code ?? err.name})`,
+    );
+  };
+  // First, because without credentials there is no use in touching the rest.
+  if (await recoverCreds(authDir).catch(unreadable)) {
+    logger.warn('creds.json was damaged, not readable or not paired; set aside as creds.json.damaged and using another copy');
+  }
+  await assertUsableCreds(authDir).catch(unreadable);
+  const { upgraded, damaged } = await prepareAuthDir(authDir).catch((err: NodeJS.ErrnoException) => {
+    throw new Error(
+      `cannot prepare ${err.path ? basename(err.path) : 'the login data'} in ${authDir} (${err.code ?? err.name}); ` +
+        'the directory must be writable and have free space',
+    );
+  });
+  if (damaged.length > 0) {
+    logger.warn({ damaged }, 'set aside damaged login files; they are restored from a backup or exchanged again');
+  }
+  if (upgraded) logger.info('login data upgraded for Baileys 7');
+  return useMultiFileAuthState(authDir).catch(unreadable);
 }
 
 /**

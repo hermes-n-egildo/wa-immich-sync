@@ -1,4 +1,17 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmdirSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { readFile } from 'node:fs/promises';
@@ -19,6 +32,7 @@ import pino from 'pino';
 import { openDb } from '../src/sync/db.ts';
 import { writeHeartbeat } from '../src/health/heartbeat.ts';
 import { ensureOutboxDirWritable } from '../src/sync/staging.ts';
+import { UPGRADE_MARKER } from '../src/wa/authUpgrade.ts';
 import { startWaClient, type WaClientOptions } from '../src/wa/client.ts';
 import { setDefaultAcl } from './helpers/defaultAcl.ts';
 import { silentWaServer } from './helpers/silentWaServer.ts';
@@ -29,6 +43,12 @@ vi.mock('@whiskeysockets/baileys', async (importActual) => ({
   default: vi.fn(() => ({ ev: Object.assign(new EventEmitter(), { flush: vi.fn(), process: vi.fn() }), ws: new EventEmitter(), end: vi.fn() })),
   fetchLatestBaileysVersion: vi.fn(async () => ({ version: [2, 3000, 0] })),
 }));
+
+/** So that a test can make it fail, as for another user's file. */
+vi.mock('node:fs', async (importActual) => {
+  const actual = await importActual<typeof import('node:fs')>();
+  return { ...actual, chmodSync: vi.fn(actual.chmodSync) };
+});
 
 const logger = pino({ level: 'silent' });
 let umask: number;
@@ -279,6 +299,56 @@ it('keeps files private where a default ACL overrides the umask', async ({ skip 
   ]);
 });
 
+it('keeps new login files private in a directory it cannot make private', async ({ skip }) => {
+  const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
+  chmodSync(dir, 0o755);
+  skip(!setDefaultAcl(dir), 'no ACL support');
+  const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
+  vi.mocked(chmodSync).mockImplementation((path, value) => {
+    if (path === dir) throw Object.assign(new Error('not the owner'), { code: 'EPERM' });
+    actual.chmodSync(path, value);
+  });
+  try {
+    const saveCreds = await start(dir);
+    const { keys } = (vi.mocked(makeWASocket).mock.lastCall![0] as { auth: AuthenticationState }).auth;
+    for (const names of [['creds.json'], ['creds.json', 'creds.json.bak']]) {
+      saveCreds();
+      await expect.poll(() => names.map((name) => mode(join(dir, name)))).toEqual(names.map(() => 0o600));
+    }
+    await keys.set({ session: { '1.0': Buffer.of(1) } });
+    await expect.poll(() => mode(join(dir, 'session-1.0.json'))).toBe(0o600);
+    expect(mode(dir)).toBe(0o755);
+  } finally {
+    vi.mocked(chmodSync).mockImplementation(actual.chmodSync);
+  }
+});
+
+// Root can read everything.
+describe.skipIf(process.getuid?.() === 0)('credentials it may not read', () => {
+  it('uses a paired backup instead', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
+    const backup = pairedCreds();
+    writeFileSync(join(dir, 'creds.json'), pairedCreds());
+    writeFileSync(join(dir, 'creds.json.bak'), backup);
+    chmodSync(join(dir, 'creds.json'), 0);
+    await start(dir);
+    expect(vi.mocked(makeWASocket).mock.lastCall![0].auth.creds).toMatchObject(pick(backup));
+    expect(existsSync(join(dir, 'creds.json.damaged'))).toBe(true);
+  });
+
+  it.each([{ backup: undefined }, { backup: validCreds() }])('changes nothing without one ($backup)', async ({ backup }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
+    if (backup) writeFileSync(join(dir, 'creds.json.bak'), backup);
+    for (const name of ['creds.json', 'session-1.0.json', 'sender-key-memory-1@g.us.json']) {
+      writeFileSync(join(dir, name), '{}');
+      chmodSync(join(dir, name), 0);
+    }
+    const before = readdirSync(dir);
+    await expect(start(dir)).rejects.toThrow(/^cannot read creds\.json in .* \(EACCES\)/);
+    expect(readdirSync(dir)).toEqual(before);
+  });
+});
+
 it('reports a key damaged while running without quoting any of it, and recovers on restart', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
   await start(dir);
@@ -295,15 +365,39 @@ it('reports a key damaged while running without quoting any of it, and recovers 
   expect(await read()).toEqual({});
 });
 
-it('does not open the login data while 6.x records that a later start would delete remain', async () => {
+it.each<{ step: string; block: (dir: string) => () => void }>([
+  {
+    step: 'removing old records',
+    block: (dir) => {
+      const record = join(dir, 'sender-key-memory-1@g.us.json');
+      mkdirSync(record); // cannot be removed like a file
+      return () => rmdirSync(record);
+    },
+  },
+  {
+    step: 'checking the keys',
+    block: (dir) => {
+      const key = join(dir, 'session-1.0.json');
+      mkdirSync(key); // cannot be read like a file
+      return () => rmdirSync(key);
+    },
+  },
+  {
+    step: 'finishing the conversion',
+    block: (dir) => {
+      const marker = join(dir, UPGRADE_MARKER);
+      symlinkSync(join(dir, 'missing', 'x'), marker); // cannot be written
+      return () => unlinkSync(marker);
+    },
+  },
+])('does not connect when $step fails', async ({ block }) => {
   const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
-  const record = join(dir, 'sender-key-memory-1@g.us.json');
-  mkdirSync(record); // cannot be removed like a file
+  const unblock = block(dir);
   vi.mocked(makeWASocket).mockClear();
-  await expect(start(dir)).rejects.toThrow('cannot prepare the login data');
+  await expect(start(dir)).rejects.toThrow(/^cannot prepare .* must be writable/);
   expect(makeWASocket).not.toHaveBeenCalled();
 
-  rmdirSync(record);
+  unblock();
   await start(dir);
   expect(makeWASocket).toHaveBeenCalledTimes(1);
 });
