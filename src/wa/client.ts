@@ -112,15 +112,16 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
     patchMessageBeforeSending: (message) => opts.updateOutgoing?.(message) ?? message,
   });
 
-  // Every save writes the complete credentials, so a later one makes up for a
-  // failed one. Unhandled, the rejection would end the process.
+  // If saving fails, stop receiving: WhatsApp then keeps new messages. The next
+  // connection is only made once the login data can be saved again.
   sock.ev.on('creds.update', () => {
-    void saveCreds().catch((err: Error) =>
+    void saveCreds().catch((err: Error) => {
       opts.logger.error(
         { err: err.message, authDir: opts.authDir },
         'could not save the WhatsApp login data; the directory must be writable and have free space',
-      ),
-    );
+      );
+      sock.end(new Error('login data not saved'));
+    });
   });
 
   const watchdog = startStallWatchdog({
