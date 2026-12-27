@@ -1,12 +1,11 @@
-import type { WASocket } from '@whiskeysockets/baileys';
+import { getBinaryNodeChild, jidNormalizedUser, type BinaryNode, type WASocket } from '@whiskeysockets/baileys';
 import type { GroupConfig } from '../types.ts';
 import { backoffDelayMs } from '../util/backoff.ts';
 import { resolveWhitelist, type GroupInfo } from './groupResolver.ts';
 
 export interface WhitelistWatchOptions {
   sock: Pick<WASocket, 'groupFetchAllParticipating'> & {
-    ev: Pick<WASocket['ev'], 'on'>;
-    ws: { readonly isOpen: boolean };
+    ws: Pick<WASocket['ws'], 'isOpen' | 'on'>;
   };
   /** Raw whitelist entries: group names or jids. */
   entries: string[];
@@ -14,8 +13,9 @@ export interface WhitelistWatchOptions {
   /** The groups were looked up on this connection. */
   onResolved: (resolved: GroupConfig[], groups: GroupInfo[]) => void;
   /**
-   * A group was renamed since. Lists the groups from onResolved that match now.
-   * One that only starts to match is left for the next connection.
+   * A group was renamed since the connection opened. Lists the groups from
+   * onResolved that match now. If that happened during the lookup, it is called
+   * right after onResolved, before any other work gets a turn. One that only starts to match is left for the next connection.
    */
   onRenamed: (resolved: GroupConfig[]) => void;
   retryBaseMs?: number;
@@ -31,23 +31,26 @@ const RETRY_MAX_MS = 5 * 60_000;
  */
 export async function watchWhitelist(opts: WhitelistWatchOptions): Promise<void> {
   const { sock, entries, logger } = opts;
-  let names: Map<string, string> | null = null;
+  let found: GroupInfo[] | null = null;
   let matched = new Set<string>();
+  /** The latest name of each group renamed on this connection. */
+  const renamed = new Map<string, string>();
 
-  // Compared with the known name, not acted on blindly: Baileys also emits this
-  // event for every group on each lookup.
-  sock.ev.on('groups.update', (updates) => {
-    if (!names) return;
-    let renamed = false;
-    for (const { id, subject } of updates) {
-      if (!id || subject === undefined || !names.has(id) || names.get(id) === subject) continue;
-      names.set(id, subject);
-      renamed = true;
-    }
-    if (!renamed) return;
-    const groups = [...names].map(([id, subject]) => ({ id, subject }));
-    opts.onRenamed(resolveWhitelist(groups, entries).resolved.filter((g) => matched.has(g.jid)));
+  // The notification itself, not Baileys' groups.update event: that can be held
+  // back and then merged with the list from a lookup, which loses the new name.
+  sock.ws.on('CB:notification', (node: BinaryNode) => {
+    const subject = getBinaryNodeChild(node, 'subject')?.attrs.subject;
+    if (node.attrs.type !== 'w:gp2' || !node.attrs.from || subject === undefined) return;
+    renamed.set(jidNormalizedUser(node.attrs.from), subject);
+    if (found) reportRenames(found);
   });
+
+  // A lookup's answer can be older than a rename that arrived before it. If it is
+  // newer instead, the notification of that later name is still on its way.
+  function reportRenames(groups: GroupInfo[]): void {
+    const current = groups.map(({ id, subject }) => ({ id, subject: renamed.get(id) ?? subject }));
+    opts.onRenamed(resolveWhitelist(current, entries).resolved.filter((g) => matched.has(g.jid)));
+  }
 
   async function lookup(attempt: number): Promise<void> {
     try {
@@ -57,9 +60,10 @@ export async function watchWhitelist(opts: WhitelistWatchOptions): Promise<void>
       }));
       const { resolved, warnings } = resolveWhitelist(groups, entries);
       for (const w of warnings) logger.warn({ warning: w }, 'whitelist');
-      names = new Map(groups.map((g) => [g.id, g.subject]));
+      found = groups;
       matched = new Set(resolved.map((g) => g.jid));
       opts.onResolved(resolved, groups);
+      if (renamed.size > 0) reportRenames(groups);
     } catch (err) {
       const retryInMs = backoffDelayMs(attempt, {
         baseMs: opts.retryBaseMs ?? RETRY_BASE_MS,

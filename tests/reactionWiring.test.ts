@@ -6,6 +6,8 @@ import Database from 'better-sqlite3';
 import type { WAMessage } from '@whiskeysockets/baileys';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
+import { renameNotice } from './helpers/renameNotice.ts';
+
 /** Drives the real daemon entry point with a fake WhatsApp client, as backfillGroupAuth does. */
 
 const G = '111@g.us';
@@ -30,7 +32,6 @@ function fakeSock() {
     }),
     sendMessage: vi.fn(async () => undefined),
     updateMediaMessage: vi.fn(),
-    ev: new EventEmitter(),
     ws,
   };
 }
@@ -84,7 +85,7 @@ it('reacts only on a connection that has confirmed the whitelist itself', async 
   expect(first.relayMessage).toHaveBeenCalledTimes(1);
 
   // Renamed while still connected: capture goes on, posting stops.
-  first.ev.emit('groups.update', [{ id: G, subject: 'Strangers' }]);
+  first.ws.emit('CB:notification', renameNotice(G, 'Strangers'));
   await opts.onMessage(first, photo('A2'));
   await settle();
   expect(first.relayMessage).toHaveBeenCalledTimes(1);
@@ -102,6 +103,22 @@ it('reacts only on a connection that has confirmed the whitelist itself', async 
   await opts.onReady(third);
   await settle();
   expect(third.relayMessage).toHaveBeenCalledTimes(1);
+});
+
+it('captures but does not react when a rename overtakes the lookup', async () => {
+  const opts = await boot();
+  const sock = fakeSock();
+  sock.groupFetchAllParticipating.mockImplementationOnce(async () => {
+    sock.ws.emit('CB:notification', renameNotice(G, 'Strangers'));
+    return { [G]: { id: G, subject: 'Family' } };
+  });
+  await opts.onReady(sock);
+  await opts.onMessage(sock, photo('A1'));
+  await settle();
+  expect(sock.relayMessage).not.toHaveBeenCalled();
+  const db = new Database(join(dir, 'synced.db'), { readonly: true });
+  expect(db.prepare('SELECT COUNT(*) AS n FROM outbox').get()).toEqual({ n: 1 });
+  db.close();
 });
 
 it('still captures when reactions cannot start', async () => {
@@ -149,7 +166,8 @@ it('captures and backfills once a late whitelist lookup succeeds, with reactions
 it('updates resent reactions, and starts backfill once per connection', async () => {
   vi.stubEnv('BACKFILL', 'true');
   const opts = await boot();
-  await opts.onReady(fakeSock());
+  const sock = fakeSock();
+  await opts.onReady(sock);
   expect(mocks.startBackfill).toHaveBeenCalledTimes(1);
   const reaction = (text: string) => ({ reactionMessage: { key: { remoteJid: G, id: 'A1' }, text } });
   expect(opts.updateOutgoing!(reaction('⏳'))).toEqual(reaction('⏳'));
@@ -157,4 +175,7 @@ it('updates resent reactions, and starts backfill once per connection', async ()
   db.prepare("INSERT INTO synced (message_id, group_jid, status, created_at) VALUES (?, ?, 'created', 1)").run(`${G}:A1`, G);
   db.close();
   expect(opts.updateOutgoing!(reaction('⏳'))).toEqual(reaction('✅'));
+  // Renamed off the whitelist: ✅ may never have been shown there, and must not be now.
+  sock.ws.emit('CB:notification', renameNotice(G, 'Strangers'));
+  expect(opts.updateOutgoing!(reaction('⏳'))).toEqual(reaction('⏳'));
 });

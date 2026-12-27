@@ -1,31 +1,27 @@
 import { EventEmitter } from 'node:events';
 import { expect, it, vi } from 'vitest';
 import { watchWhitelist } from '../src/wa/whitelistWatch.ts';
+import { renameNotice } from './helpers/renameNotice.ts';
 
 const FAMILY = { id: '1@g.us', subject: 'Family' };
 const WORK = { id: '2@g.us', subject: 'Work' };
 
 function setup(entries = ['Family']) {
-  const ev = new EventEmitter();
-  const ws = { isOpen: true };
-  const fetch = vi.fn(async (): Promise<unknown> => {
-    // As Baileys does on every lookup.
-    ev.emit('groups.update', [FAMILY, WORK]);
-    return { [FAMILY.id]: FAMILY, [WORK.id]: WORK };
-  });
+  const ws = Object.assign(new EventEmitter(), { isOpen: true });
+  const fetch = vi.fn(async (): Promise<unknown> => ({ [FAMILY.id]: FAMILY, [WORK.id]: WORK }));
   const onResolved = vi.fn();
   const onRenamed = vi.fn();
   const logger = { warn: vi.fn() };
   const watch = () =>
     watchWhitelist({
-      sock: { ev, ws, groupFetchAllParticipating: fetch } as never,
+      sock: { ws, groupFetchAllParticipating: fetch } as never,
       entries,
       logger,
       onResolved,
       onRenamed,
       retryBaseMs: 5,
     });
-  return { ev, ws, fetch, onResolved, onRenamed, logger, watch };
+  return { ws, rename: (id: string, subject: string) => ws.emit('CB:notification', renameNotice(id, subject)), fetch, onResolved, onRenamed, logger, watch };
 }
 const pause = () => new Promise((resolve) => setTimeout(resolve, 60));
 
@@ -51,13 +47,15 @@ it('stops retrying once the connection is gone', async () => {
 it('matches again when a group is renamed, and only then', async () => {
   const s = setup(['Family', WORK.id]);
   await s.watch();
-  s.ev.emit('groups.update', [FAMILY, { id: '1@g.us', announce: true }, { id: '9@g.us', subject: 'Family' }]);
+  for (const [type, tag] of [['w:gp2', 'announcement'], ['other', 'subject']]) {
+    s.ws.emit('CB:notification', { tag: 'notification', attrs: { type, from: FAMILY.id }, content: [{ tag, attrs: { subject: 'X' } }] });
+  }
   expect(s.onRenamed).not.toHaveBeenCalled();
 
-  s.ev.emit('groups.update', [{ id: '1@g.us', subject: 'Strangers' }]);
+  s.rename(FAMILY.id, 'Strangers');
   expect(s.onRenamed).toHaveBeenLastCalledWith([{ jid: WORK.id, name: 'Work' }]);
 
-  s.ev.emit('groups.update', [{ id: '1@g.us', subject: 'Family' }]);
+  s.rename(FAMILY.id, 'Family');
   expect(s.onRenamed.mock.lastCall![0]).toHaveLength(2);
   expect(s.fetch).toHaveBeenCalledTimes(1);
 });
@@ -65,6 +63,22 @@ it('matches again when a group is renamed, and only then', async () => {
 it('leaves a group that only starts to match later for the next connection', async () => {
   const s = setup();
   await s.watch();
-  s.ev.emit('groups.update', [{ id: WORK.id, subject: 'Family' }]);
+  s.rename(WORK.id, 'Family');
+  expect(s.onRenamed).toHaveBeenLastCalledWith([{ jid: FAMILY.id, name: 'Family' }]);
+});
+
+it('honours a rename that arrives before the answer to the lookup', async () => {
+  const s = setup();
+  s.fetch.mockRejectedValueOnce(new Error('timed out'));
+  await s.watch();
+  s.rename(FAMILY.id, 'Strangers');
+  expect(s.onRenamed).not.toHaveBeenCalled();
+  await pause();
+  // The answer still has the old name. Capture may use it, reactions may not.
+  expect(s.onResolved).toHaveBeenCalledExactlyOnceWith([{ jid: FAMILY.id, name: 'Family' }], [FAMILY, WORK]);
+  expect(s.onRenamed).toHaveBeenCalledExactlyOnceWith([]);
+  expect(s.onRenamed.mock.invocationCallOrder[0]).toBeGreaterThan(s.onResolved.mock.invocationCallOrder[0]!);
+
+  s.rename(FAMILY.id, 'Family');
   expect(s.onRenamed).toHaveBeenLastCalledWith([{ jid: FAMILY.id, name: 'Family' }]);
 });

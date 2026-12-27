@@ -68,6 +68,9 @@ export async function relayAndConfirm(
 export type ReactionStage = 'captured' | 'stored';
 export type ReactionEmojis = Partial<Record<ReactionStage, string>>;
 
+/** Queue rows cleaned up in one go. Small, because SQLite blocks the process meanwhile. */
+const TIDY_ROWS = 500;
+
 interface DueReaction {
   messageId: string;
   key: WAMessageKey;
@@ -132,13 +135,12 @@ export class ReactionStore {
 
   /**
    * The reaction in one of `groupJids` that has been due longest, so new
-   * messages cannot keep a retry waiting. Finding a row with nothing to send
-   * cleans up all of them at once: one commit each would block the process for
-   * seconds when there are many.
+   * messages cannot keep a retry waiting. `tidied` means that it cleaned up some
+   * rows with nothing to send instead: let other work go first, then ask again.
    */
-  next(now: number, groupJids: Iterable<string>): DueReaction | null {
+  next(now: number, groupJids: Iterable<string>): DueReaction | 'tidied' | null {
     const longestDue = this.db.prepare(
-      `SELECT r.message_id AS messageId, r.key_json AS keyJson, r.attempts, r.next_try_at AS dueAt,
+      `SELECT r.rowid, r.message_id AS messageId, r.key_json AS keyJson, r.attempts, r.next_try_at AS dueAt,
               r.created_at AS capturedAt, s.created_at AS storedAt, o.message_id AS queued
          FROM reaction_queue r
          LEFT JOIN synced s ON s.message_id = r.message_id
@@ -147,34 +149,33 @@ export class ReactionStore {
         ORDER BY r.next_try_at, r.rowid LIMIT 1`,
     );
     let first: (DueReaction & { dueAt: number }) | null = null;
-    let tidied = false;
     for (const jid of groupJids) {
-      for (;;) {
-        const row = longestDue.get(jid, now) as
-          | {
-              messageId: string;
-              keyJson: string;
-              attempts: number;
-              dueAt: number;
-              capturedAt: number;
-              storedAt: number | null;
-              queued: string | null;
-            }
-          | undefined;
-        if (!row) break;
-        const { messageId, attempts, dueAt, storedAt } = row;
-        const stage: ReactionStage = storedAt !== null && this.emojis.stored ? 'stored' : 'captured';
-        const reachedAt = stage === 'stored' ? storedAt! : row.capturedAt;
-        const dropped = storedAt === null && row.queued === null;
-        if (this.emojis[stage] && !dropped && reachedAt >= now - this.retentionMs) {
-          if (!first || dueAt < first.dueAt) {
-            first = { messageId, key: JSON.parse(row.keyJson) as WAMessageKey, stage, attempts, dueAt };
+      const row = longestDue.get(jid, now) as
+        | {
+            rowid: number;
+            messageId: string;
+            keyJson: string;
+            attempts: number;
+            dueAt: number;
+            capturedAt: number;
+            storedAt: number | null;
+            queued: string | null;
           }
-          break;
-        }
-        if (tidied) this.remove(messageId);
-        else this.tidy(now);
-        tidied = true;
+        | undefined;
+      if (!row) continue;
+      const { messageId, attempts, dueAt, storedAt } = row;
+      const stage: ReactionStage = storedAt !== null && this.emojis.stored ? 'stored' : 'captured';
+      const reachedAt = stage === 'stored' ? storedAt! : row.capturedAt;
+      const dropped = storedAt === null && row.queued === null;
+      if (!this.emojis[stage] || dropped || reachedAt < now - this.retentionMs) {
+        // From this row on: one commit for each would be slow when there are many.
+        this.tidy(now, row.rowid - 1);
+        // Never offer the same row twice, or the caller would ask forever.
+        if ((longestDue.get(jid, now) as typeof row)?.messageId === messageId) this.remove(messageId);
+        return 'tidied';
+      }
+      if (!first || dueAt < first.dueAt) {
+        first = { messageId, key: JSON.parse(row.keyJson) as WAMessageKey, stage, attempts, dueAt };
       }
     }
     return first;
@@ -206,10 +207,11 @@ export class ReactionStore {
   }
 
   /** A new connection is a fresh chance: failures on the old one say nothing about it. */
-  resetBackoff(now: number): void {
-    this.db
-      .prepare('UPDATE reaction_queue SET attempts = 0, next_try_at = ? WHERE next_try_at > ?')
-      .run(now, now);
+  resetBackoff(now: number, groupJids: Iterable<string>): void {
+    const reset = this.db.prepare(
+      'UPDATE reaction_queue SET attempts = 0, next_try_at = ? WHERE group_jid = ? AND next_try_at > ?',
+    );
+    for (const jid of groupJids) reset.run(now, jid, now);
   }
 
   remove(messageId: string): void {
@@ -217,8 +219,8 @@ export class ReactionStore {
   }
 
   /**
-   * Scans the whole queue, so call it rarely. Forgets messages that can no
-   * longer get a useful reaction: the drain gave up on them, or they were
+   * Cleans up the first rows after rowid `after`. Returns where to go on, or null
+   * at the end of the queue. Forgets messages that can no longer get a useful reaction: the drain gave up on them, or they were
    * uploaded and their last reaction is too late. Parks those that only wait for
    * their upload, because captured is not shown or is too late, or forgets them
    * if stored is not shown either. Wakes any whose upload finished without
@@ -227,34 +229,47 @@ export class ReactionStore {
    * `synced` holds every message ever copied, so look rows up in it one by one
    * by primary key: a plain IN (SELECT ...) with a date would read all of it.
    */
-  tidy(now: number): void {
+  tidy(now: number, after = 0): number | null {
+    const { last, count } = this.db
+      .prepare(
+        `SELECT MAX(id) AS last, COUNT(*) AS count
+           FROM (SELECT rowid AS id FROM reaction_queue WHERE rowid > ? ORDER BY rowid LIMIT ?)`,
+      )
+      .get(after, TIDY_ROWS) as { last: number | null; count: number };
+    if (last === null) return null;
+    this.db.transaction(() => this.tidyRows(now, after, last))();
+    return count < TIDY_ROWS ? null : last;
+  }
+
+  private tidyRows(now: number, after: number, last: number): void {
     const oldest = now - this.retentionMs;
+    const these = 'reaction_queue.rowid > ? AND reaction_queue.rowid <= ?';
     const queued = 'SELECT 1 FROM outbox o WHERE o.message_id = reaction_queue.message_id';
     this.db
       .prepare(
         `DELETE FROM reaction_queue
-          WHERE NOT EXISTS (${queued})
+          WHERE ${these} AND NOT EXISTS (${queued})
             AND NOT EXISTS (SELECT 1 FROM synced s
                              WHERE s.message_id = reaction_queue.message_id
                                AND ${this.emojis.stored ? 's' : 'reaction_queue'}.created_at >= ?)`,
       )
-      .run(oldest);
+      .run(after, last, oldest);
     this.db
       .prepare(
         `UPDATE reaction_queue SET attempts = 0, next_try_at = NULL
-          WHERE next_try_at IS NOT NULL AND created_at < ? AND EXISTS (${queued})`,
+          WHERE ${these} AND next_try_at IS NOT NULL AND created_at < ? AND EXISTS (${queued})`,
       )
-      .run(this.emojis.captured ? oldest : Infinity);
+      .run(after, last, this.emojis.captured ? oldest : Infinity);
     if (!this.emojis.stored) {
-      this.db.prepare('DELETE FROM reaction_queue WHERE next_try_at IS NULL').run();
+      this.db.prepare(`DELETE FROM reaction_queue WHERE ${these} AND next_try_at IS NULL`).run(after, last);
       return;
     }
     this.db
       .prepare(
         `UPDATE reaction_queue SET next_try_at = ?
-          WHERE next_try_at IS NULL AND NOT EXISTS (${queued})`,
+          WHERE ${these} AND next_try_at IS NULL AND NOT EXISTS (${queued})`,
       )
-      .run(now);
+      .run(now, after, last);
   }
 }
 
@@ -270,6 +285,9 @@ export interface ReactorDeps {
 const RETRY_BASE_MS = 30_000;
 const RETRY_MAX_MS = 60 * 60_000;
 const TIDY_EVERY_MS = 60 * 60_000;
+
+/** Let everything else that is waiting run first. */
+const yieldToOthers = () => new Promise((resolve) => setImmediate(resolve));
 
 interface Link {
   readonly sock: ReactionSock;
@@ -302,6 +320,7 @@ export function createReactor(deps: ReactorDeps) {
   let scheduled = false;
   let stopped = false;
   let tidiedAt = 0;
+  let tidying = false;
 
   const warn = (err: unknown, message: string, extra: object = {}): void =>
     deps.logger.warn({ ...extra, err: err instanceof Error ? err.message : String(err) }, message);
@@ -323,7 +342,7 @@ export function createReactor(deps: ReactorDeps) {
       while (!stopped && link === mine && mine.sock.ws.isOpen) {
         const due = store.next(now(), mine.groupJids);
         if (!due) return;
-        await send(mine, due);
+        await (due === 'tidied' ? yieldToOthers() : send(mine, due));
       }
     } catch (err) {
       warn(err, 'reaction pass failed');
@@ -366,13 +385,24 @@ export function createReactor(deps: ReactorDeps) {
     });
   }
 
-  function tidy(): void {
+  async function tidy(): Promise<void> {
+    if (tidying) return;
+    tidying = true;
     tidiedAt = now();
-    attempt(() => store.tidy(tidiedAt), 'reaction queue cleanup failed');
+    try {
+      for (let after: number | null = 0; after !== null && !stopped; await yieldToOthers()) {
+        after = store.tidy(now(), after);
+      }
+    } catch (err) {
+      warn(err, 'reaction queue cleanup failed');
+    } finally {
+      tidying = false;
+    }
+    kick(); // it may have found finished uploads
   }
 
   const timer = setInterval(() => {
-    if (now() - tidiedAt >= TIDY_EVERY_MS) tidy();
+    if (now() - tidiedAt >= TIDY_EVERY_MS) void tidy();
     kick();
   }, deps.intervalMs ?? 30_000);
   timer.unref();
@@ -394,9 +424,10 @@ export function createReactor(deps: ReactorDeps) {
      * the whitelist gets none, even for media captured before.
      */
     connect(sock: ReactionSock, groupJids: Iterable<string>): void {
-      link = { sock, groupJids: new Set(groupJids), busy: false };
-      attempt(() => store.resetBackoff(now()), 'reaction backoff reset failed');
-      tidy();
+      const groups = new Set(groupJids);
+      link = { sock, groupJids: groups, busy: false };
+      attempt(() => store.resetBackoff(now(), groups), 'reaction backoff reset failed');
+      void tidy();
       kick();
     },
     /** The whitelist of the connection in use changed, as after a group rename. */
@@ -408,13 +439,15 @@ export function createReactor(deps: ReactorDeps) {
     /**
      * The last change before Baileys encrypts a message. A member's device can
      * ask for a `captured` reaction again long after `stored` replaced it, and
-     * would then show the old one, so it gets `stored` instead. Not cancelled:
+     * would then show the old one, so it gets `stored` instead. Not in a group
+     * off the whitelist, where `stored` may never have been shown. Not cancelled:
      * that would also cancel the other messages the device asked for.
      */
     updateOutgoing(message: proto.IMessage): proto.IMessage {
       const { reactionMessage } = message;
       if (!reactionMessage || reactionMessage.text !== emojis.captured) return message;
       const { remoteJid, id } = reactionMessage.key ?? {};
+      if (!remoteJid || !link?.sock.ws.isOpen || !link.groupJids.has(remoteJid)) return message;
       let outdated = false;
       attempt(() => {
         outdated = store.showsStored(`${remoteJid}:${id}`);
