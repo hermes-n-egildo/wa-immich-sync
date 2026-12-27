@@ -91,7 +91,12 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
   const { version } = await fetchLatestBaileysVersion();
   opts.logger.info({ waVersion: version.join('.') }, 'using WhatsApp web version');
 
-  const { state, saveCreds, close: closeLogin } = await openLogin(opts.authDir, opts.logger);
+  // WhatsApp keeps new messages while disconnected. The attempts add up even if the
+  // connection had opened, so that lasting trouble cannot become a storm.
+  const { state, saveCreds } = await openLogin(opts.authDir, opts.logger, () => {
+    reconnectAttempt = opts.reconnectAttempt ?? 0;
+    queueMicrotask(() => void sock.end(new Error('login data unusable')));
+  });
   const sock = makeWASocket({
     version,
     auth: state,
@@ -106,17 +111,7 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
     markOnlineOnConnect: false,
   });
 
-  // If saving fails, stop receiving: WhatsApp then keeps new messages. The next
-  // connection is only made once the login data can be saved again.
-  sock.ev.on('creds.update', () => {
-    void saveCreds().catch((err: Error) => {
-      opts.logger.error(
-        { err: err.message, authDir: opts.authDir },
-        'could not save the WhatsApp login data; the directory must be writable and have free space',
-      );
-      sock.end(new Error('login data not saved'));
-    });
-  });
+  sock.ev.on('creds.update', saveCreds);
 
   const watchdog = startStallWatchdog({
     timeoutMs: STALL_TIMEOUT_MS,
@@ -172,9 +167,6 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
       // it has already confirmed to WhatsApp, and drops them after this event.
       // They would not be sent again.
       sock.ev.flush();
-      // Keys this connection still tries to save could replace newer ones of the
-      // next. A message whose key was refused is not confirmed, so it comes again.
-      closeLogin();
       // It also removes all listeners after this event, but can still be handing
       // over a message: it confirms one first and waits for that to be sent.
       queueMicrotask(() => sock.ev.process(deliver));
@@ -184,7 +176,10 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
       opts.logger.warn({ statusCode, loggedOut }, 'WhatsApp connection closed');
 
       if (loggedOut) {
-        opts.logger.error('Logged out by WhatsApp. Delete the auth dir and re-run `npm run pair`.');
+        opts.logger.error(
+          { authDir: opts.authDir },
+          'Logged out by WhatsApp. Stop the daemon, delete auth.db, auth.db-wal and auth.db-shm in the auth dir, and pair again.',
+        );
         return;
       }
       // Transient disconnect: recreate the socket (listeners re-register).
