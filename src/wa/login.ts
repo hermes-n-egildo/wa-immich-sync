@@ -36,8 +36,8 @@ export async function openLogin(authDir: string, logger: Logger, onFailure: () =
     // use before, it has been lost, and may come back, for example with its mount.
     if (!statSync(path, { throwIfNoEntry: retire.has(path) })) await createLogin(path);
     database = openDb(path);
-    // Baileys would take a file without credentials, such as an empty one, for a new installation.
-    if (!database.prepare('SELECT 1 FROM creds').get()) {
+    // Baileys would take a file without this row, such as an empty one, for a new installation.
+    if (!database.prepare(`SELECT 1 FROM creds WHERE key = '__creds__'`).get()) {
       throw Object.assign(new Error(), { code: 'NO_CREDENTIALS' });
     }
     const { state, saveCreds } = await useSqliteAuthState({ dbPath: path, database });
@@ -71,6 +71,8 @@ export async function openLogin(authDir: string, logger: Logger, onFailure: () =
     const save = async (work: () => unknown): Promise<void> => {
       if (retired) return;
       try {
+        // SQLite would go on writing to a file that was deleted or whose mount is gone.
+        statSync(path);
         await work();
       } catch (err) {
         throw fail(err);
@@ -140,7 +142,7 @@ async function readKeys<T extends keyof SignalDataTypeMap>(
   for (const id of ids) {
     try {
       const key = await keys.get(type, [id]);
-      if (type === 'pre-key' && key[id] && !isKeyPair(key[id])) throw new Error('incomplete');
+      if (key[id] && !isUsable(type, key[id])) throw new Error('damaged');
       Object.assign(found, key);
     } catch (err) {
       if (err instanceof Database.SqliteError) throw err;
@@ -150,10 +152,13 @@ async function readKeys<T extends keyof SignalDataTypeMap>(
   return found;
 }
 
-/** Baileys would offer WhatsApp a pre-key without checking it. */
-function isKeyPair(value: unknown): boolean {
-  const { public: pub, private: priv } = value as Partial<KeyPair>;
-  return pub?.length === 32 && priv?.length === 32;
+/** Whether a key has the form Baileys expects, which it does not check itself. */
+function isUsable(type: keyof SignalDataTypeMap, key: unknown): boolean {
+  if (type === 'pre-key') {
+    const { public: pub, private: priv } = key as Partial<KeyPair>;
+    return pub?.length === 32 && priv?.length === 32;
+  }
+  return !['session', 'sender-key', 'identity-key'].includes(type) || key instanceof Uint8Array;
 }
 
 /**
