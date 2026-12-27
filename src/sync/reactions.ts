@@ -429,6 +429,13 @@ export function createReactor(deps: ReactorDeps) {
      * the whitelist gets none, even for media captured before.
      */
     connect(sock: ReactionSock, groupJids: Iterable<string>): void {
+      // A setup error can make whitelist handling repeat on the same socket.
+      // Preserve its worker and backoff, including an outstanding server ACK.
+      if (link?.sock === sock) {
+        link.groupJids = new Set(groupJids);
+        kick();
+        return;
+      }
       const mine: Link = { sock, groupJids: new Set(groupJids), busy: true };
       link = mine;
       // A new connection is a fresh chance: failures on the old one say nothing about
@@ -467,20 +474,22 @@ export function createReactor(deps: ReactorDeps) {
      * ask for a `captured` reaction again long after `stored` replaced it, and
      * would then show the old one, so it gets `stored` instead. Not on the first
      * send: what was sent must match what is recorded, and `stored` follows. Not
-     * in a group off the whitelist, where `stored` may never have been shown. Not
-     * cancelled: that would also cancel the other messages the device asked for.
-     * If the database cannot tell, it gets an empty one, which shows no reaction:
-     * a missing reaction claims nothing, and an old one could replace `stored`.
+     * in a group off the whitelist, where `stored` may never have been shown.
+     * There, or if the database cannot tell, it gets an empty reaction: this may
+     * clear one already shown, but never shows an obsolete captured stage.
+     * Throwing instead would cancel the other messages in the device's retry batch.
      */
     updateOutgoing(message: proto.IMessage): proto.IMessage {
       const { reactionMessage } = message;
       if (!reactionMessage || reactionMessage.text !== emojis.captured || firstSends.has(reactionMessage)) return message;
       const { remoteJid, id } = reactionMessage.key ?? {};
-      if (!remoteJid || !link?.sock.ws.isOpen || !link.groupJids.has(remoteJid)) return message;
+      if (!remoteJid || !link?.sock.ws.isOpen) return message;
       let text: string | undefined = '';
-      attempt(() => {
-        text = store.showsStored(`${remoteJid}:${id}`) ? emojis.stored : emojis.captured;
-      }, 'could not check whether a reaction is out of date');
+      if (link.groupJids.has(remoteJid)) {
+        attempt(() => {
+          text = store.showsStored(`${remoteJid}:${id}`) ? emojis.stored : emojis.captured;
+        }, 'could not check whether a reaction is out of date');
+      }
       return text === emojis.captured ? message : { ...message, reactionMessage: { ...reactionMessage, text } };
     },
     stop(): void {

@@ -208,7 +208,7 @@ it('updates resent reactions, and starts backfill once per connection', async ()
   db.prepare("INSERT INTO synced (message_id, group_jid, status, created_at) VALUES (?, ?, 'created', 1)").run(`${G}:A1`, G);
   db.close();
   expect(opts.updateOutgoing!(reaction('⏳'))).toEqual(reaction('✅'));
-  // Renamed off the whitelist: ✅ may never have been shown there, and must not be now.
+  // Off the whitelist: neither promote to ✅ nor replay an obsolete ⏳.
   sock.ws.emit('CB:notification', renameNotice(G, 'Strangers'));
-  expect(opts.updateOutgoing!(reaction('⏳'))).toEqual(reaction('⏳'));
+  expect(opts.updateOutgoing!(reaction('⏳'))).toEqual(reaction(''));
 });

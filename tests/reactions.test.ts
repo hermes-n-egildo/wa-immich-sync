@@ -399,9 +399,13 @@ describe('progress reactions', () => {
     expect(s.reactor.updateOutgoing(message('⏳'))).toEqual(message('✅'));
     expect(s.reactor.updateOutgoing(message('⏳', 'A2'))).toEqual(message('⏳', 'A2'));
     for (const other of [message('✅'), { conversation: 'summary' }]) expect(s.reactor.updateOutgoing(other)).toBe(other);
-    // Only where reactions may be sent now: the group may be off the whitelist.
+    // Off the whitelist, never promote or replay a stale captured reaction.
     s.reactor.setGroups(wa.sock, ['other@g.us']);
-    expect(s.reactor.updateOutgoing(message('⏳'))).toEqual(message('⏳'));
+    expect(s.reactor.updateOutgoing(message('⏳'))).toEqual(message(''));
+    expect(s.reactor.updateOutgoing(message('⏳', 'A2'))).toEqual(message('', 'A2'));
+    const summary = { conversation: 'backfill summary' };
+    expect(s.reactor.updateOutgoing(summary)).toBe(summary);
+    expect(s.reactor.updateOutgoing(message('✅'))).toEqual(message('✅'));
     s.reactor.setGroups(wa.sock, [G]);
     wa.ws.isOpen = false;
     expect(s.reactor.updateOutgoing(message('⏳'))).toEqual(message('⏳'));
@@ -493,6 +497,48 @@ describe('progress reactions', () => {
     expect(wa.sent()).toHaveLength(2);
   });
 
+  it('reuses the same connection while a reaction awaits acknowledgement', async () => {
+    const s = setup();
+    const wa = fakeSock();
+    let finish!: () => void;
+    wa.relayMessage.mockImplementationOnce(() => new Promise<void>((resolve) => {
+      finish = resolve;
+    }));
+    s.capture();
+    s.reactor.connect(wa.sock, [G]);
+    await vi.waitFor(() => expect(wa.sent()).toEqual(['A1⏳']));
+    const tidy = vi.spyOn(s.store, 'tidy');
+    s.reactor.connect(wa.sock, [G]);
+    s.reactor.connect(wa.sock, [G]);
+    await settle();
+    expect(wa.sent()).toEqual(['A1⏳']);
+    expect(tidy).not.toHaveBeenCalled();
+    finish();
+    await vi.waitFor(() =>
+      expect(s.db.prepare('SELECT next_try_at FROM reaction_queue').get()).toEqual({ next_try_at: null }),
+    );
+    s.sync();
+    await vi.waitFor(() => expect(wa.sent()).toEqual(['A1⏳', 'A1✅']));
+  });
+
+  it('keeps retry backoff when whitelist handling repeats on the same connection', async () => {
+    const s = setup();
+    const wa = fakeSock();
+    wa.relayMessage.mockRejectedValueOnce(new Error('refused'));
+    s.capture();
+    s.reactor.connect(wa.sock, [G]);
+    const due = () => s.db.prepare('SELECT attempts, next_try_at FROM reaction_queue').get();
+    await vi.waitFor(() => expect(due()).toMatchObject({ attempts: 1 }));
+    const deferred = due() as { attempts: number; next_try_at: number };
+    expect(deferred.next_try_at).toBeGreaterThan(s.clock.at);
+    s.reactor.connect(wa.sock, [G]);
+    await settle();
+    expect(due()).toEqual(deferred);
+    expect(wa.sent()).toEqual(['A1⏳']);
+    s.clock.at = deferred.next_try_at;
+    await vi.waitFor(() => expect(wa.sent()).toEqual(['A1⏳', 'A1⏳']));
+  });
+
   it('makes failed reactions due again in steps on a new connection', async () => {
     const s = setup({ intervalMs: DAY });
     for (let i = 0; i < 1_800; i++) s.capture(`A${i}`);
@@ -503,7 +549,8 @@ describe('progress reactions', () => {
     wa.relayMessage.mockReturnValue(new Promise(() => {}));
     const left = [];
     const tidy = vi.spyOn(s.store, 'tidy');
-    s.reactor.connect(wa.sock, [G]);
+    const old = fakeSock();
+    s.reactor.connect(old.sock, [G]);
     s.reactor.connect(wa.sock, [G]); // replaced during the first cleanup
     while (waiting() > 0 && left.length < 100) {
       left.push(waiting());
@@ -728,9 +775,9 @@ describe('progress reactions', () => {
     s.capture();
     await settle();
     s.outbox.markSyncedAndRemove(s.outbox.due(Date.now(), 1)[0]!, 'asset', 'created');
-    s.reactor.connect(wa.sock, [G]);
-    await settle();
-    expect(wa.sent()).toEqual(['A1⏳', 'A1✅']);
+    const next = fakeSock();
+    s.reactor.connect(next.sock, [G]);
+    await vi.waitFor(() => expect(next.sent()).toEqual(['A1✅']));
   });
 
   it('never shows captured for a message the drain gave up on', async () => {
