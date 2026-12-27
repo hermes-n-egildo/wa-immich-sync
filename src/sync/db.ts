@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import Database from 'better-sqlite3';
 
@@ -10,6 +10,9 @@ import Database from 'better-sqlite3';
 export function openDb(path: string): Database.Database {
   if (path !== ':memory:') {
     mkdirSync(dirname(path), { recursive: true });
+    // Created here rather than by SQLite so that it is private before it has content.
+    // Appending nothing leaves alone one that another process has just created.
+    if (!existsSync(path)) writeFileSync(path, '', { flag: 'a' });
     restrictAccess(path);
   }
   const db = new Database(path);
@@ -25,8 +28,9 @@ export function openDb(path: string): Database.Database {
 }
 
 /**
- * Take away other users' access to a database from an earlier version. SQLite
- * gives the files it creates next to it the same permissions, whatever the umask.
+ * Take away other users' access to the database. One from an earlier version can be
+ * open to them, and so can a new one where a default ACL overrides the umask. SQLite
+ * gives the files it creates next to it the same permissions.
  */
 function restrictAccess(path: string): void {
   for (const file of [path, `${path}-wal`, `${path}-shm`]) {

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import makeWASocket, {
   addTransactionCapability,
+  BufferJSON,
   Curve,
   DEFAULT_CONNECTION_CONFIG,
   generateSignalPubKey,
@@ -20,6 +21,16 @@ import { silentWaServer } from './helpers/silentWaServer.ts';
 const GROUP = '120363000000000000@g.us';
 const LID_COPY = fixture.lid.fileName.replace(/--(\d+)--/, '--$1_1--');
 const logger = pino({ level: 'silent' });
+
+/** A group key Baileys can read, with a number to recognise it by. */
+const keyNumber = (senderKeyId: number): string => {
+  const key = JSON.parse(fixture.lid.content, BufferJSON.reviver) as Uint8Array;
+  const [state] = JSON.parse(Buffer.from(key).toString());
+  return JSON.stringify(Buffer.from(JSON.stringify([{ ...state, senderKeyId }])), BufferJSON.replacer);
+};
+/** Valid JSON around a record of which the end is missing. */
+const CUT_SHORT = JSON.stringify(Buffer.from('[{"senderKeyId":1,"senderCh'), BufferJSON.replacer);
+const numberOf = (key: unknown): number => JSON.parse(Buffer.from(key as Uint8Array).toString())[0].senderKeyId;
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -60,11 +71,11 @@ describe('received group keys', () => {
   });
 
   it.each(['', '.bak'])('keeps the key 7.x already has (as "<key>%s")', async (suffix) => {
-    const dir = authDir({ [fixture.lid.fileName]: '"old"', [`${LID_COPY}${suffix}`]: '"new"' });
+    const dir = authDir({ [fixture.lid.fileName]: keyNumber(1), [`${LID_COPY}${suffix}`]: keyNumber(2) });
     await prepareAuthDir(dir);
     const { state } = await useMultiFileAuthState(dir);
     const id = `${GROUP}::900000000002_1::3`;
-    expect(await state.keys.get('sender-key', [id])).toEqual({ [id]: 'new' });
+    expect(numberOf((await state.keys.get('sender-key', [id]))[id])).toBe(2);
   });
 
   it('recovers from being interrupted halfway through a copy', async () => {
@@ -77,10 +88,10 @@ describe('received group keys', () => {
     expect(existsSync(join(dir, `${LID_COPY}.tmp`))).toBe(false);
   });
 
-  it('accepts a new key from a sender whose saved key was damaged', async () => {
+  it.each([fixture.lid.content.slice(0, 40), CUT_SHORT])('accepts a new key from a sender whose saved key was damaged: %s', async (content) => {
     const author = '15550000002:1@s.whatsapp.net';
     const damaged = `sender-key-${GROUP}--15550000002--1.json`;
-    const dir = authDir({ [damaged]: fixture.lid.content.slice(0, 40) });
+    const dir = authDir({ [damaged]: content });
     await prepareAuthDir(dir);
     expect(existsSync(join(dir, `${damaged}.damaged`))).toBe(true);
 
@@ -105,21 +116,32 @@ describe('received group keys', () => {
       [fixture.lid.fileName]: fixture.lid.content,
       ...Object.fromEntries(damaged.map((ext) => [target + ext, '{"a'])),
     });
-    expect(await prepareAuthDir(dir)).toEqual({ upgraded: true, damaged: damaged.length });
+    expect(await prepareAuthDir(dir)).toEqual({ upgraded: true, damaged: expect.toSatisfy((names) => names.length === damaged.length) });
     expect(await decryptQueued(dir, '900000000002:3@lid', fixture.lid.queuedCiphertext)).toBe('queued photo');
   });
 
-  it('keeps a good 7.x backup of a damaged key', async () => {
-    const dir = authDir({ [fixture.lid.fileName]: '"old"', [LID_COPY]: '{"a', [`${LID_COPY}.bak`]: '"new"' });
+  it.each(['{"a', 'null', CUT_SHORT])('keeps a good 7.x backup of a damaged key: %s', async (damaged) => {
+    const dir = authDir({ [fixture.lid.fileName]: keyNumber(1), [LID_COPY]: damaged, [`${LID_COPY}.bak`]: keyNumber(2) });
     await prepareAuthDir(dir);
     const { state } = await useMultiFileAuthState(dir);
     const id = `${GROUP}::900000000002_1::3`;
-    expect(await state.keys.get('sender-key', [id])).toEqual({ [id]: 'new' });
+    expect(numberOf((await state.keys.get('sender-key', [id]))[id])).toBe(2);
+  });
+
+  it.each<{ format: string; encode: (states: { senderChainKey: { seed: Uint8Array } }[]) => unknown }>([
+    { format: 'byte arrays', encode: (states) => Buffer.from(JSON.stringify(states)) },
+    { format: 'a list outside a buffer', encode: (states) => states },
+    { format: 'an empty record', encode: () => Buffer.from('[]') },
+  ])('keeps a group key saved as $format', async ({ encode }) => {
+    const key = JSON.parse(fixture.lid.content, BufferJSON.reviver) as Uint8Array;
+    const states = JSON.parse(Buffer.from(key).toString(), BufferJSON.reviver);
+    const dir = authDir({ [UPGRADE_MARKER]: '', [LID_COPY]: JSON.stringify(encode(states), BufferJSON.replacer) });
+    expect(await prepareAuthDir(dir)).toEqual({ upgraded: false, damaged: [] });
   });
 
   it('sets aside files damaged after the upgrade too', async () => {
     const dir = authDir({ [UPGRADE_MARKER]: '', 'session-1.0.json': '', 'session-2.0.json': '{}' });
-    expect(await prepareAuthDir(dir)).toEqual({ upgraded: false, damaged: 1 });
+    expect(await prepareAuthDir(dir)).toEqual({ upgraded: false, damaged: ['session-1.0.json'] });
     expect(readdirSync(dir).sort()).toEqual([UPGRADE_MARKER, 'session-1.0.json.damaged', 'session-2.0.json']);
   });
 

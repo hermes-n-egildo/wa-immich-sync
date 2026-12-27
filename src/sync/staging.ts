@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdir, open, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, open, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 /**
@@ -174,6 +174,11 @@ export async function ensureOutboxDirWritable(dir: string, guards: OverlapGuard[
         'unreferenced file in this directory. Point OUTBOX_DIR at a dedicated empty directory.',
     );
   }
+
+  // The umask alone does not keep staged photos private: a default ACL on a
+  // parent directory overrides it. Fails if someone else owns the directory,
+  // which can still be used, with the permissions it has.
+  await chmod(dir, 0o700).catch(() => {});
 
   const probePath = join(dir, '.write-probe');
   await writeFile(probePath, '');

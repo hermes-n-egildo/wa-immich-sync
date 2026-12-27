@@ -1,7 +1,16 @@
 import { existsSync } from 'node:fs';
 import { chmod, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { AuthFileCorruptError, BufferJSON, type AuthenticationCreds } from '@whiskeysockets/baileys';
+import {
+  addTransactionCapability,
+  AuthFileCorruptError,
+  BufferJSON,
+  DEFAULT_CONNECTION_CONFIG,
+  initAuthCreds,
+  type AuthenticationCreds,
+  type SignalKeyStore,
+} from '@whiskeysockets/baileys';
+import pino from 'pino';
 
 /** Present once the upgrade is complete. Not `.json`, so Baileys ignores it. */
 export const UPGRADE_MARKER = 'baileys-7-upgrade-done';
@@ -17,10 +26,10 @@ const HOSTED_DEVICE = '99';
 
 /**
  * Get login data ready for Baileys 7: set damaged files aside, and the first time
- * convert what 6.x saved. Must run before Baileys opens the directory. If
- * interrupted, the next call continues.
+ * convert what 6.x saved. Must run before Baileys opens the directory, with no
+ * earlier connection still writing to it. If interrupted, the next call continues.
  */
-export async function prepareAuthDir(authDir: string): Promise<{ upgraded: boolean; damaged: number }> {
+export async function prepareAuthDir(authDir: string): Promise<{ upgraded: boolean; damaged: string[] }> {
   await mkdir(authDir, { recursive: true });
   const marker = join(authDir, UPGRADE_MARKER);
   const upgraded = !existsSync(marker);
@@ -64,7 +73,7 @@ async function forgetWhoHasOurKeys(authDir: string): Promise<void> {
 }
 
 /**
- * Rename damaged files to `.damaged` and return how many there were. A crash or
+ * Rename damaged files to `.damaged` and return their names. A crash or
  * power loss can leave half a file. 6.x treated one as missing; 7.x fails on it
  * every time, while it replaces a missing one. For the credentials, see
  * recoverCreds.
@@ -74,33 +83,39 @@ async function forgetWhoHasOurKeys(authDir: string): Promise<void> {
  * crash in between must not leave it behind. For someone else's key this only
  * sends ours once more.
  */
-async function setAsideDamaged(authDir: string): Promise<number> {
-  let damaged = 0;
+async function setAsideDamaged(authDir: string): Promise<string[]> {
+  const damaged: string[] = [];
+  const isSenderKey = await senderKeyCheck();
   for (const name of await readdir(authDir)) {
     if (!/\.json(\.bak)?$/.test(name) || name.startsWith('creds.json')) continue;
     const path = join(authDir, name);
     // Missing by now if it was a record removed below.
-    if (!existsSync(path) || (await readJson(path)) !== undefined) continue;
+    if (!existsSync(path)) continue;
+    const content = await readJson(path);
     const [, group] = /^sender-key-(?!memory-)(.+?)--/.exec(name) ?? [];
+    if (group ? await isSenderKey(content) : content !== undefined) continue;
     if (group) {
       const record = join(authDir, `sender-key-memory-${group}.json`);
       for (const old of [record, `${record}.bak`]) await rm(old, { force: true });
     }
     await rename(path, `${path}.damaged`);
-    damaged++;
+    damaged.push(name);
   }
   return damaged;
 }
 
 /**
- * Set `creds.json` aside if it is damaged, or JSON but not credentials, and its
- * backup is good: the next save would replace that with the damaged file.
- * Otherwise it stays, because an error is better than silently starting over as
- * an unpaired device. Returns whether it did. No save may be in progress.
+ * Set `creds.json` aside if its backup is better: the next save would replace that
+ * with the damaged file. Better means credentials when these are not, or paired
+ * when these are not, since pairing is never undone in place. Otherwise it stays,
+ * because an error is better than silently starting over as an unpaired device.
+ * Returns whether it did. No save may be in progress.
  */
 export async function recoverCreds(authDir: string): Promise<boolean> {
   const path = join(authDir, 'creds.json');
-  if (!existsSync(path) || isCreds(await readJson(path)) || !isCreds(await readJson(`${path}.bak`))) return false;
+  if (!existsSync(path)) return false;
+  const [current, backup] = [await readJson(path), await readJson(`${path}.bak`)];
+  if (!isCreds(backup) || (isCreds(current) && (isPaired(current) || !isPaired(backup)))) return false;
   await rename(path, `${path}.damaged`);
   return true;
 }
@@ -140,12 +155,13 @@ export async function assertUsableCreds(authDir: string): Promise<void> {
 }
 
 /**
- * Take away other users' access to login data that already exists. Baileys keeps
- * the previous version of a file as `.bak` with its old permissions, so new
- * files being private is not enough.
+ * Create the directory if needed and take away other users' access to it and to
+ * what it already holds. Baileys keeps the previous version of a file as `.bak`
+ * with its old permissions, so new files being private is not enough. Neither is
+ * the umask: a default ACL on a parent directory overrides it.
  */
 export async function restrictAccess(authDir: string): Promise<void> {
-  if (!existsSync(authDir)) return;
+  await mkdir(authDir, { recursive: true });
   for (const path of [authDir, ...(await readdir(authDir)).map((name) => join(authDir, name))]) {
     const { mode } = await stat(path);
     if (mode & 0o077) await chmod(path, mode & 0o700);
@@ -166,7 +182,6 @@ async function publish(path: string, content: string): Promise<void> {
 /** Whether these are the parts of the credentials that Baileys cannot connect without. */
 function isCreds(value: unknown): boolean {
   const { noiseKey, signedIdentityKey, signedPreKey, registrationId } = (value ?? {}) as Partial<AuthenticationCreds>;
-  const isBytes = (data: unknown, length: number) => data instanceof Uint8Array && data.length === length;
   return (
     [noiseKey, signedIdentityKey, signedPreKey?.keyPair].every(
       (pair) => isBytes(pair?.public, 32) && isBytes(pair?.private, 32),
@@ -175,6 +190,44 @@ function isCreds(value: unknown): boolean {
     Number.isInteger(signedPreKey?.keyId) &&
     Number.isInteger(registrationId)
   );
+}
+
+/** Whether these credentials belong to a paired device; both parts are set by pairing. */
+function isPaired(value: unknown): boolean {
+  const { me, account } = (value ?? {}) as Partial<AuthenticationCreds>;
+  return !!me?.id && !!account;
+}
+
+/**
+ * Returns a check of whether Baileys can decode a saved group key. One it cannot,
+ * it can neither use nor replace. The content has had several formats, so this asks
+ * Baileys itself, by replacing the key with a made-up one in memory.
+ */
+async function senderKeyCheck(): Promise<(value: unknown) => Promise<boolean>> {
+  const logger = pino({ level: 'silent' });
+  let saved: unknown;
+  const store = {
+    get: async (type: string, [id]: string[]) => (type === 'sender-key' && saved ? { [id!]: saved } : {}),
+    set: async () => {},
+  } as SignalKeyStore;
+  const keys = addTransactionCapability(store, logger, { maxCommitRetries: 1, delayBetweenTriesMs: 0 });
+  const signal = DEFAULT_CONNECTION_CONFIG.makeSignalRepository({ creds: initAuthCreds(), keys }, logger);
+  const [group, sender] = ['1@g.us', '1@lid'];
+  const { senderKeyDistributionMessage } = await signal.encryptGroupMessage({ group, meId: sender, data: Buffer.of(0) });
+  const item = { groupId: group, axolotlSenderKeyDistributionMessage: senderKeyDistributionMessage };
+  return async (value) => {
+    // Baileys takes anything else for a missing key, even if the backup is good.
+    if (!(value instanceof Uint8Array || Array.isArray(value))) return false;
+    saved = value;
+    return signal.processSenderKeyDistributionMessage({ item, authorJid: sender }).then(
+      () => true,
+      () => false,
+    );
+  };
+}
+
+function isBytes(data: unknown, length: number): boolean {
+  return data instanceof Uint8Array && data.length === length;
 }
 
 /** The content of a file as Baileys reads it, or undefined if it is missing or damaged. */

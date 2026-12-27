@@ -88,30 +88,27 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
   // the pairing and group listing scripts have not.
   process.umask(0o077);
 
-  // Only on the first start: on a reconnect the old socket may still be writing.
-  if (opts.reconnectAttempt === undefined) {
-    try {
-      await restrictAccess(opts.authDir);
-    } catch (err) {
-      opts.logger.warn({ err: (err as Error).message }, 'other users may be able to read the login data');
+  try {
+    await restrictAccess(opts.authDir);
+  } catch (err) {
+    opts.logger.warn({ err: (err as Error).message }, 'other users may be able to read the login data');
+  }
+  try {
+    const { upgraded, damaged } = await prepareAuthDir(opts.authDir);
+    if (damaged.length > 0) {
+      opts.logger.warn({ damaged }, 'set aside damaged login files; they are restored from a backup or exchanged again');
     }
-    try {
-      const { upgraded, damaged } = await prepareAuthDir(opts.authDir);
-      if (damaged > 0) {
-        opts.logger.warn({ damaged }, 'set aside damaged login files; they are restored from a backup or exchanged again');
-      }
-      if (upgraded) opts.logger.info('login data upgraded for Baileys 7');
-    } catch (err) {
-      if (!oldRecordsForgotten(opts.authDir)) {
-        throw new Error(
-          `cannot prepare the login data in ${opts.authDir} (${(err as NodeJS.ErrnoException).code}); ` +
-            'the directory must be writable and have free space',
-        );
-      }
-      // Without the rest, senders are asked to resend; not a reason to stay
-      // offline. The next start tries again.
-      opts.logger.warn({ err: (err as Error).message }, 'could not finish preparing the login data');
+    if (upgraded) opts.logger.info('login data upgraded for Baileys 7');
+  } catch (err) {
+    if (!oldRecordsForgotten(opts.authDir)) {
+      throw new Error(
+        `cannot prepare the login data in ${opts.authDir} (${(err as NodeJS.ErrnoException).code}); ` +
+          'the directory must be writable and have free space',
+      );
     }
+    // Without the rest, senders are asked to resend; not a reason to stay
+    // offline. The next start tries again.
+    opts.logger.warn({ err: (err as Error).message }, 'could not finish preparing the login data');
   }
 
   const { state, saveCreds } = await loadLogin(opts).catch((err: NodeJS.ErrnoException) => {
@@ -125,16 +122,29 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
         : `cannot read ${file} in ${opts.authDir} (${err.code ?? err.name})`,
     );
   });
-  // The same for keys, which are read as they are needed: Baileys logs those
-  // errors itself.
+  // A connection can go on writing after it closed. The next one waits for writes
+  // in progress and new ones are refused, or an old key could replace a newer one.
+  // A message whose key was refused was not confirmed, so it is delivered again.
+  let closed = false;
+  const writes = new Set<Promise<void>>();
+  const track = (write: Promise<void>): Promise<void> => {
+    const done = write.catch(() => {}).finally(() => writes.delete(done));
+    writes.add(done);
+    return write;
+  };
   const keys: SignalKeyStore = {
     ...state.keys,
+    set: async (data) => {
+      if (closed) throw new Error('not saving keys of a closed connection');
+      await track(Promise.resolve(state.keys.set(data)));
+    },
+    // As above, without quoting the file: Baileys logs these errors itself.
     get: async (type, ids) => {
       try {
         return await state.keys.get(type, ids);
       } catch (err) {
         if (!(err instanceof AuthFileCorruptError)) throw err;
-        throw new Error(`login data file ${err.path} is damaged; restart to set it aside`);
+        throw new Error(`login data file ${err.path} is damaged; it is set aside at the next connection`);
       }
     },
   };
@@ -161,15 +171,13 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
 
   // Every save writes the complete credentials, so a later one makes up for a
   // failed one. Unhandled, the rejection would end the process.
-  let saved = Promise.resolve();
   sock.ev.on('creds.update', () => {
-    const save = saveCreds().catch((err: Error) =>
+    void track(saveCreds()).catch((err: Error) =>
       opts.logger.error(
         { err: err.message, authDir: opts.authDir },
         'could not save the WhatsApp login data; the directory must be writable and have free space',
       ),
     );
-    saved = saved.then(() => save);
   });
 
   const watchdog = startStallWatchdog({
@@ -222,6 +230,11 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
 
     if (connection === 'close') {
       watchdog.stop();
+      // While catching up after being offline, Baileys holds messages back that
+      // it has already confirmed to WhatsApp, and drops them after this event.
+      // They would not be sent again.
+      sock.ev.flush();
+      closed = true;
       const statusCode = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)
         ?.output?.statusCode;
       const loggedOut = statusCode === DisconnectReason.loggedOut;
@@ -232,8 +245,8 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
         return;
       }
       // Transient disconnect: recreate the socket (listeners re-register), once
-      // this one has finished saving the credentials the next will read.
-      scheduleReconnect(opts, reconnectAttempt, { statusCode, after: () => saved });
+      // this one has finished saving the login data the next will read.
+      scheduleReconnect(opts, reconnectAttempt, { statusCode, after: () => Promise.all(writes) });
     }
   });
 
@@ -282,7 +295,7 @@ async function loadLogin({ authDir, logger }: WaClientOptions): ReturnType<typeo
 function scheduleReconnect(
   opts: WaClientOptions,
   failures: number,
-  { statusCode, after }: { statusCode?: number; after?: () => Promise<void> } = {},
+  { statusCode, after }: { statusCode?: number; after?: () => Promise<unknown> } = {},
 ): void {
   const attempt = failures + 1;
   const delayMs = backoffDelayMs(failures, {
