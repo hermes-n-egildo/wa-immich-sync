@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import { deflateSync } from 'node:zlib';
@@ -84,7 +84,7 @@ it('keeps the login across restarts', async () => {
 it('makes saved login data survive a power loss', async () => {
   const pragma = vi.spyOn(Database.prototype, 'pragma');
   await openLogin(newDir(), logger, () => {});
-  const database = pragma.mock.contexts[0] as Database.Database;
+  const database = pragma.mock.contexts.at(-1) as Database.Database;
   expect(database.pragma('synchronous', { simple: true })).toBe(2); // FULL
 });
 
@@ -98,6 +98,12 @@ it('keeps login data private, also what an earlier version left readable', async
   expect(readdirSync(dir).sort()).toEqual(['auth.db', 'auth.db-shm', 'auth.db-wal', 'creds.json']);
   expect(readdirSync(dir).filter((name) => mode(join(dir, name)) !== 0o600)).toEqual([]);
   expect(mode(dir)).toBe(0o700);
+
+  const damaged = newDir();
+  chmodSync(damaged, 0o755);
+  for (const name of ['creds.json', 'auth.db']) writeFileSync(join(damaged, name), '');
+  await expect(start(damaged)).rejects.toThrow('cannot open');
+  expect([mode(damaged), mode(join(damaged, 'creds.json'))]).toEqual([0o700, 0o600]);
 });
 
 it('keeps files private where a default ACL overrides the umask', async ({ skip }) => {
@@ -150,14 +156,32 @@ it.each([
   await expect(start(dir)).rejects.toThrow('cannot open');
 });
 
-it('can start after a first start that could not create the login data', async () => {
+it.each(['pragma', 'exec', 'close'] as const)('can start after a first start that was interrupted (%s)', async (step) => {
   const dir = newDir();
-  vi.spyOn(Database.prototype, 'pragma').mockImplementationOnce(() => {
-    throw Object.assign(new Error(), { code: 'SQLITE_FULL' });
+  const run = Database.prototype[step] as (...args: unknown[]) => unknown;
+  vi.spyOn(Database.prototype, step).mockImplementation(function (this: unknown, ...args: unknown[]) {
+    run.apply(this, args);
+    if (step !== 'exec' || String(args[0]).includes('CREATE TABLE')) throw Object.assign(new Error(), { code: 'STOPPED' });
+    return undefined as never;
   });
-  await expect(start(dir)).rejects.toThrow('SQLITE_FULL');
+  await expect(start(dir)).rejects.toThrow('STOPPED');
+  expect(existsSync(join(dir, 'auth.db'))).toBe(false);
+  vi.restoreAllMocks();
+  writeFileSync(join(dir, 'auth.db.new'), 'cut short'.repeat(200));
   await start(dir);
   expect(makeWASocket).toHaveBeenCalledTimes(1);
+  expect(readdirSync(dir).sort()).toEqual(['auth.db', 'auth.db-shm', 'auth.db-wal']);
+});
+
+it('starts over completely when only auth.db was deleted', async () => {
+  const old = newDir();
+  const sock = await start(old);
+  auth().creds.me = { id: '15550000001:2@s.whatsapp.net' };
+  sock.ev.emit('creds.update', {});
+  const dir = newDir();
+  copyFileSync(join(old, 'auth.db-wal'), join(dir, 'auth.db-wal'));
+  await start(dir);
+  expect(auth().creds.me).toBeUndefined();
 });
 
 it('does not offer pre-keys that were lost because the process stopped while making them', async () => {
@@ -178,6 +202,32 @@ it('does not offer pre-keys that were lost because the process stopped while mak
   sockets().results[1]!.value.ev.emit('creds.update', {});
   await start(dir);
   expect(auth().creds).toMatchObject({ firstUnuploadedPreKeyId: 6, nextPreKeyId: 11 });
+});
+
+it('does not offer a damaged pre-key', async () => {
+  const dir = newDir();
+  const sock = await start(dir);
+  const { creds, keys } = auth();
+  const { update } = await getNextPreKeys(auth() as Parameters<typeof getNextPreKeys>[0], 5);
+  creds.nextPreKeyId = update.nextPreKeyId!;
+  sock.ev.emit('creds.update', {});
+  expect(Object.keys(await keys.get('pre-key', ['1', '2', '3', '4', '5']))).toHaveLength(5);
+  openDb(join(dir, 'auth.db')).exec(`UPDATE signal_keys SET value = replace(value, 'public', 'qublic') WHERE id = '3'`).close();
+  await start(dir);
+  const next = await getNextPreKeys(auth() as Parameters<typeof getNextPreKeys>[0], 5);
+  expect(Object.keys(next.preKeys)).toEqual(['6', '7', '8', '9', '10']);
+});
+
+it('can save keys while they are being listed', async () => {
+  await start(newDir());
+  const { keys } = auth();
+  await keys.set({ session: { '1.0': Buffer.of(1), '2.0': Buffer.of(1) } });
+  const listed: string[] = [];
+  for await (const id of keys.listIds!('session')) {
+    listed.push(id);
+    await keys.set({ session: { '3.0': Buffer.of(1) } });
+  }
+  expect(listed).toEqual(['1.0', '2.0']);
 });
 
 // Root ignores permissions.
@@ -239,6 +289,25 @@ describe('reconnecting', () => {
     expect(auth().creds.registrationId).toBe(id);
   });
 
+  it('does not start over when the login data disappears, and uses it once it is back', async () => {
+    const errors = vi.spyOn(logger, 'error');
+    const { dir, id, drop } = await connected();
+    renameSync(dir, `${dir}-away`);
+    mkdirSync(dir);
+    drop();
+    await expect.poll(() => vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(10_000);
+    await expect.poll(() => errors.mock.calls.length).toBe(1);
+    expect(readdirSync(dir)).toEqual([]);
+
+    rmSync(dir, { recursive: true });
+    renameSync(`${dir}-away`, dir);
+    await expect.poll(() => vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(20_000);
+    await expect.poll(() => sockets().calls.length).toBe(2);
+    expect(auth().creds.registrationId).toBe(id);
+  });
+
   it.each([
     {
       what: 'saved',
@@ -246,6 +315,13 @@ describe('reconnecting', () => {
       use: () => auth().keys.set({ session: { '1.0': Buffer.of(1) } }),
     },
     { what: 'read', fault: 'DROP TABLE signal_keys', use: () => auth().keys.get('session', ['1.0']) },
+    {
+      what: 'listed',
+      fault: 'DROP TABLE signal_keys',
+      use: async () => {
+        for await (const _ of auth().keys.listIds!('session'));
+      },
+    },
   ])('disconnects when keys cannot be $what, and waits longer each time', async ({ fault, use }) => {
     const dir = newDir();
     await pair(dir);
