@@ -55,7 +55,7 @@ it('matches again when a group is renamed, and only then', async () => {
   s.rename(FAMILY.id, 'Strangers');
   expect(s.onRenamed).toHaveBeenLastCalledWith([{ jid: WORK.id, name: 'Work' }]);
 
-  s.rename(FAMILY.id, 'Family');
+  s.rename(FAMILY.id, 'Family', 2_001);
   expect(s.onRenamed.mock.lastCall![0]).toHaveLength(2);
   expect(s.fetch).toHaveBeenCalledTimes(1);
 });
@@ -79,7 +79,7 @@ it('honours a rename that arrives before the answer to the lookup', async () => 
   expect(s.onRenamed).toHaveBeenCalledExactlyOnceWith([]);
   expect(s.onRenamed.mock.invocationCallOrder[0]).toBeGreaterThan(s.onResolved.mock.invocationCallOrder[0]!);
 
-  s.rename(FAMILY.id, 'Family');
+  s.rename(FAMILY.id, 'Family', 2_001);
   expect(s.onRenamed).toHaveBeenLastCalledWith([{ jid: FAMILY.id, name: 'Family' }]);
 });
 
@@ -166,4 +166,15 @@ it('keeps a group when others leave it, or when it is whitelisted by its jid', a
   expect(s.onRenamed).not.toHaveBeenCalled();
   s.ws.emit('CB:notification', membership('remove', { jid: '900@lid' }));
   expect(s.onRenamed.mock.lastCall![0]).toMatchObject([{ jid: FAMILY.id }]);
+});
+
+it.each([['Family', 'Strangers'], ['Strangers', 'Family']])('trusts neither of two names from the same second: %s, %s', async (...order) => {
+  const s = setup();
+  await s.watch();
+  for (const name of order) s.rename(FAMILY.id, name, 2_000);
+  expect(s.onRenamed).toHaveBeenLastCalledWith([]);
+  s.rename(FAMILY.id, 'Family', 2_001);
+  expect(s.onRenamed.mock.lastCall![0]).toHaveLength(1);
+  s.rename(FAMILY.id, 'Family', 2_001); // the same one again
+  expect(s.onRenamed.mock.lastCall![0]).toHaveLength(1);
 });

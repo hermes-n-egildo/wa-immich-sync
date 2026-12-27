@@ -41,7 +41,7 @@ export async function watchWhitelist(opts: WhitelistWatchOptions): Promise<void>
   const { sock, entries, logger } = opts;
   let found: GroupInfo[] | null = null;
   let matched = new Set<string>();
-  /** The latest known name of each group, and when it got it (seconds, WhatsApp's clock). */
+  /** The latest name of each group, '' if unknown, and since when (seconds, WhatsApp's clock). */
   const names = new Map<string, { subject: string; since: number }>();
 
   // The notification itself, not Baileys' groups.update event: that can be held
@@ -54,7 +54,10 @@ export async function watchWhitelist(opts: WhitelistWatchOptions): Promise<void>
     const id = jidNormalizedUser(node.attrs.from);
     const since = Number(node.attrs.t ?? Date.now() / 1000);
     // While catching up after being offline, old renames can arrive after newer ones.
-    if (since >= (names.get(id)?.since ?? 0)) names.set(id, { subject, since });
+    // Within the same second nobody can tell which came last, so the name is unknown.
+    const known = names.get(id);
+    const unsure = known?.since === since && known.subject !== subject;
+    if (since >= (known?.since ?? 0)) names.set(id, { subject: unsure ? '' : subject, since });
     if (found) reportNames(found);
   });
 
@@ -80,8 +83,8 @@ export async function watchWhitelist(opts: WhitelistWatchOptions): Promise<void>
       for (const w of warnings) logger.warn({ warning: w }, 'whitelist');
       found = groups;
       matched = new Set(resolved.map((g) => g.jid));
-      // The answer can be older than a rename that arrived before it. Times are in
-      // whole seconds, so if they are equal, believe the rename.
+      // The answer can be older than a rename that arrived before it, also if the
+      // times are equal, as they are in whole seconds.
       for (const { id, subject, subjectTime } of answer) {
         const since = subjectTime || 0;
         if (since > (names.get(id)?.since ?? -1)) names.set(id, { subject, since });

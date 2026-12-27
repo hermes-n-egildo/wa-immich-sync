@@ -406,9 +406,9 @@ describe('progress reactions', () => {
     wa.ws.isOpen = false;
     expect(s.reactor.updateOutgoing(message('⏳'))).toEqual(message('⏳'));
     wa.ws.isOpen = true;
-    // Never in the way of a send, not even without a database.
+    // Never in the way of a send, not even without a database. Then rather none than an old one.
     s.db.close();
-    expect(s.reactor.updateOutgoing(message('⏳'))).toEqual(message('⏳'));
+    expect(s.reactor.updateOutgoing(message('⏳'))).toEqual(message(''));
   });
 
   it('sends and records captured, then stored, when the upload finishes while captured is prepared', async () => {

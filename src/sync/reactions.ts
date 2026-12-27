@@ -469,17 +469,19 @@ export function createReactor(deps: ReactorDeps) {
      * send: what was sent must match what is recorded, and `stored` follows. Not
      * in a group off the whitelist, where `stored` may never have been shown. Not
      * cancelled: that would also cancel the other messages the device asked for.
+     * If the database cannot tell, it gets an empty one, which shows no reaction:
+     * a missing reaction claims nothing, and an old one could replace `stored`.
      */
     updateOutgoing(message: proto.IMessage): proto.IMessage {
       const { reactionMessage } = message;
       if (!reactionMessage || reactionMessage.text !== emojis.captured || firstSends.has(reactionMessage)) return message;
       const { remoteJid, id } = reactionMessage.key ?? {};
       if (!remoteJid || !link?.sock.ws.isOpen || !link.groupJids.has(remoteJid)) return message;
-      let outdated = false;
+      let text: string | undefined = '';
       attempt(() => {
-        outdated = store.showsStored(`${remoteJid}:${id}`);
+        text = store.showsStored(`${remoteJid}:${id}`) ? emojis.stored : emojis.captured;
       }, 'could not check whether a reaction is out of date');
-      return outdated ? { ...message, reactionMessage: { ...reactionMessage, text: emojis.stored } } : message;
+      return text === emojis.captured ? message : { ...message, reactionMessage: { ...reactionMessage, text } };
     },
     stop(): void {
       stopped = true;
