@@ -496,8 +496,18 @@ export function createReactor(deps: ReactorDeps) {
 const BUSY_TIMEOUT_MS = 100;
 
 /**
+ * Size of SQLite's write-ahead log, in pages of 4 kB, from which a reaction write
+ * moves it into the database file. That waits for the disk. The other connection
+ * does it from 1,000 pages, so normally it never comes to this.
+ */
+const CHECKPOINT_PAGES = 10_000;
+
+/**
  * Reactions are optional: when they cannot start, capture and upload still must.
- * They get their own connection for the short timeout above. `close` it last.
+ * They get their own connection, which waits as little as possible: for other
+ * processes as above, and for the disk only when SQLite needs that to keep the
+ * file intact. So a power cut can lose the latest reactions, but never media: the
+ * other connection still waits until each of its own writes is on the disk.
  */
 export function startReactions(
   dbPath: string,
@@ -508,6 +518,8 @@ export function startReactions(
   let db: Database.Database | undefined;
   try {
     db = openDb(dbPath, BUSY_TIMEOUT_MS);
+    db.pragma('synchronous = NORMAL');
+    db.pragma(`wal_autocheckpoint = ${CHECKPOINT_PAGES}`);
     const opened = db;
     return { ...createReactor({ store: new ReactionStore(db, emojis), logger }), close: () => void opened.close() };
   } catch (err) {

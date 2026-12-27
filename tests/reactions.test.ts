@@ -1,8 +1,8 @@
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type Database from 'better-sqlite3';
+import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WAMessage } from '@whiskeysockets/baileys';
 import { openDb } from '../src/sync/db.ts';
@@ -88,6 +88,14 @@ function setup(
 
 /** Let the worker run until it has nothing left to do. */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
+
+/** Only that one says explicitly that it is not for a new connection. */
+function withoutHourlyCleanup(store: ReactionStore) {
+  const tidy = store.tidy.bind(store);
+  vi.spyOn(store, 'tidy').mockImplementation((now, after, retryNow) =>
+    retryNow === false ? null : tidy(now, after, retryNow),
+  );
+}
 
 describe('progress reactions', () => {
   it('shows captured first, and stored only once the upload and album filing succeed', async () => {
@@ -261,6 +269,23 @@ describe('progress reactions', () => {
     s.clock.at += 60_000;
     await settle();
     expect(wa.sent()).toEqual(['BAD⏳', 'GOOD⏳', 'BAD⏳']);
+  });
+
+  it('waits longer after each refusal, up to an hour', async () => {
+    const s = setup();
+    const wa = fakeSock();
+    wa.relayMessage.mockRejectedValue(new Error('refused'));
+    s.reactor.connect(wa.sock, [G]);
+    s.capture();
+    for (let n = 0; n < 9; n++) {
+      await expect.poll(() => wa.sent().length).toBe(n + 1);
+      await settle();
+      const { due } = s.db.prepare('SELECT next_try_at AS due FROM reaction_queue').get() as { due: number };
+      const expected = Math.min(30_000 * 2 ** n, 60 * 60_000);
+      expect((due - s.clock.at) / expected).toBeGreaterThanOrEqual(0.8);
+      expect((due - s.clock.at) / expected).toBeLessThanOrEqual(1.2);
+      s.clock.at = due;
+    }
   });
 
   it('resends on the next connection what a disconnect cut off, however often that happens', async () => {
@@ -567,7 +592,7 @@ describe('progress reactions', () => {
     s.reactor.connect(wa.sock, [G]);
     s.capture();
     await settle();
-    vi.spyOn(s.store, 'tidy').mockReturnValueOnce(null); // the hourly one
+    withoutHourlyCleanup(s.store);
     s.clock.at += 7 * DAY + 1000;
     await settle();
     s.reactor.connect(wa.sock, [G]);
@@ -605,7 +630,7 @@ describe('progress reactions', () => {
     s.sync();
     await settle();
     s.clock.at += 7 * DAY + 1000;
-    vi.spyOn(s.store, 'tidy').mockReturnValueOnce(null); // the hourly one
+    withoutHourlyCleanup(s.store);
     s.reactor.setGroups(wa.sock, [G]);
     await settle();
     expect(wa.sent()).toEqual([]);
@@ -790,6 +815,28 @@ describe('progress reactions', () => {
     expect(logger.warn).toHaveBeenCalledOnce();
     expect(startReactions(file, {}, logger)).toBeUndefined();
     expect(logger.warn).toHaveBeenCalledOnce();
+    db.close();
+  });
+
+  it('does not wait for the disk on each write, unlike capture', () => {
+    const { file, db } = dbFile();
+    const pragma = vi.spyOn(Database.prototype, 'pragma');
+    const reactor = startReactions(file, { captured: '⏳' }, { info: vi.fn(), warn: vi.fn() })!;
+    const own = pragma.mock.contexts[0] as Database.Database;
+    pragma.mockRestore();
+    stops.push(reactor.stop);
+    expect(own).not.toBe(db);
+    expect(own.pragma('synchronous', { simple: true })).toBe(1); // NORMAL
+    expect(db.pragma('synchronous', { simple: true })).toBe(2); // FULL
+
+    // Emptying the log into the database file waits too. Leave that to the other connection.
+    const log = () => statSync(`${file}-wal`).size / 4096;
+    for (let i = 0; i < 1_500; i++) reactor.track(`${G}:A${i}`, key(`A${i}`));
+    expect(log()).toBeGreaterThan(2_000);
+    const [{ busy, log: pages, checkpointed }] = db.pragma('wal_checkpoint(TRUNCATE)') as [Record<string, number>];
+    expect([busy, pages, checkpointed]).toEqual([0, 0, 0]);
+    expect(log()).toBe(0);
+    reactor.close();
     db.close();
   });
 

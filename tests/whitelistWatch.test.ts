@@ -109,3 +109,19 @@ it('ignores a rename that is older than the name it already knows', async () => 
   expect(later.onResolved).toHaveBeenCalledOnce();
   expect(later.onRenamed).not.toHaveBeenCalled();
 });
+
+it('reports a rename that overtook the lookup even if handling the answer fails', async () => {
+  const s = setup();
+  s.fetch.mockImplementationOnce(async () => {
+    s.rename(FAMILY.id, 'Strangers');
+    return { [FAMILY.id]: FAMILY };
+  });
+  s.onResolved.mockImplementationOnce(() => {
+    throw new Error('database is locked');
+  });
+  await s.watch();
+  expect(s.onRenamed).toHaveBeenLastCalledWith([]);
+  await pause();
+  expect(s.onResolved).toHaveBeenCalledTimes(2); // tried again
+  expect(s.onRenamed).toHaveBeenLastCalledWith([]);
+});

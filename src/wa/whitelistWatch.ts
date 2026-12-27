@@ -62,14 +62,18 @@ export async function watchWhitelist(opts: WhitelistWatchOptions): Promise<void>
       for (const w of warnings) logger.warn({ warning: w }, 'whitelist');
       found = groups;
       matched = new Set(resolved.map((g) => g.jid));
-      opts.onResolved(resolved, groups);
       // The answer can be older than a rename that arrived before it. Times are in
       // whole seconds, so if they are equal, believe the rename.
       for (const { id, subject, subjectTime } of answer) {
         const since = subjectTime || 0;
         if (since > (names.get(id)?.since ?? -1)) names.set(id, { subject, since });
       }
-      if (groups.some(({ id, subject }) => names.get(id)?.subject !== subject)) reportNames(groups);
+      try {
+        opts.onResolved(resolved, groups);
+      } finally {
+        // Also if that failed halfway: it can have started reactions by then.
+        if (groups.some(({ id, subject }) => names.get(id)?.subject !== subject)) reportNames(groups);
+      }
     } catch (err) {
       const retryInMs = backoffDelayMs(attempt, {
         baseMs: opts.retryBaseMs ?? RETRY_BASE_MS,
