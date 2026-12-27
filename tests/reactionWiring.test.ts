@@ -135,12 +135,11 @@ it('captures and backfills once a late whitelist lookup succeeds, with reactions
   sock.groupFetchAllParticipating.mockRejectedValueOnce(new Error('timed out'));
   await opts.onReady(sock);
   vi.mocked(setTimeout).mockRestore();
-  expect(mocks.startBackfill).toHaveBeenLastCalledWith(expect.objectContaining({ groupJids: [] }));
+  expect(mocks.startBackfill).not.toHaveBeenCalled();
 
   lookUpAgain();
   await settle();
-  expect(mocks.startBackfill).toHaveBeenCalledTimes(2);
-  expect(mocks.startBackfill).toHaveBeenLastCalledWith(expect.objectContaining({ sock, groupJids: [G] }));
+  expect(mocks.startBackfill).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sock, groupJids: [G] }));
   await opts.onMessage(sock, photo('A1'));
   const db = new Database(join(dir, 'synced.db'), { readonly: true });
   expect(db.prepare('SELECT COUNT(*) AS n FROM outbox').get()).toEqual({ n: 1 });

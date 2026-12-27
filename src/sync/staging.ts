@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, open, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { makeDirPrivate } from '../util/access.ts';
 
 /**
  * Marker written into the staging directory the first time it is prepared.
@@ -91,13 +92,14 @@ export function stagedPathFor(dir: string, messageId: string): string {
  */
 export async function stageFile(dir: string, messageId: string, bytes: Buffer): Promise<string> {
   const tmpDir = join(dir, 'tmp');
-  await mkdir(tmpDir, { recursive: true });
+  await mkdir(tmpDir, { recursive: true, mode: 0o700 });
 
   const name = safeName(messageId);
   const tmpPath = join(tmpDir, name);
   const finalPath = join(dir, name);
 
-  const handle = await open(tmpPath, 'w');
+  // With the mode given here, a default ACL cannot open the file to others.
+  const handle = await open(tmpPath, 'w', 0o600);
   try {
     await handle.writeFile(bytes);
     await handle.sync();
@@ -162,7 +164,7 @@ export async function ensureOutboxDirWritable(dir: string, guards: OverlapGuard[
   // mkdir must run before the readdir below: a directory that does not exist
   // yet is the common "fresh OUTBOX_DIR" case and must be accepted, not
   // mistaken for ENOENT-as-refusal.
-  await mkdir(dir, { recursive: true });
+  await mkdir(dir, { recursive: true, mode: 0o700 });
 
   const existing = await readdir(dir);
   const alreadyMarked = existing.includes(OUTBOX_MARKER_FILE);
@@ -174,6 +176,10 @@ export async function ensureOutboxDirWritable(dir: string, guards: OverlapGuard[
         'unreferenced file in this directory. Point OUTBOX_DIR at a dedicated empty directory.',
     );
   }
+
+  // If someone else owns the directory this fails. It can still be used: what
+  // is staged is private itself, and warnIfExposed reports the rest.
+  makeDirPrivate(dir);
 
   const probePath = join(dir, '.write-probe');
   await writeFile(probePath, '');

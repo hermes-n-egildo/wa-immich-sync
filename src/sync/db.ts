@@ -1,6 +1,7 @@
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import Database from 'better-sqlite3';
+import { databaseFiles, makePrivate } from '../util/access.ts';
 
 /**
  * Open the sqlite database used by both the dedup store and the outbox.
@@ -11,7 +12,14 @@ import Database from 'better-sqlite3';
  * connection that is writing.
  */
 export function openDb(path: string, busyTimeoutMs = 5_000): Database.Database {
-  if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
+  if (path !== ':memory:') {
+    mkdirSync(dirname(path), { recursive: true });
+    // Created here rather than by SQLite so that it is private before it has content.
+    // Appending nothing leaves alone one that another process has just created.
+    if (!existsSync(path)) writeFileSync(path, '', { flag: 'a', mode: 0o600 });
+    // SQLite gives the files it creates next to it the same permissions.
+    databaseFiles(path).forEach(makePrivate);
+  }
   const db = new Database(path, { timeout: busyTimeoutMs });
   db.pragma('journal_mode = WAL');
   // WAL's default synchronous level is NORMAL, which fsyncs the WAL only at

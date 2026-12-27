@@ -24,6 +24,7 @@ import { OldestAnchors, startBackfill } from './sync/backfill.ts';
 import { handleBackfillMessage } from './sync/backfillIngest.ts';
 import { watchWhitelist } from './wa/whitelistWatch.ts';
 import { startWaClient } from './wa/client.ts';
+import { warnIfExposed } from './util/access.ts';
 import { createGate } from './util/gate.ts';
 import { AlertStore } from './alert/alertStore.ts';
 import { createAlerter } from './alert/alerter.ts';
@@ -81,6 +82,7 @@ async function main(): Promise<void> {
   await ensureOutboxDirWritable(outboxDir, outboxGuards());
 
   const db = openDb(dedupDb);
+  warnIfExposed(logger, outboxDir, dedupDb);
   // DedupStore must be constructed before OutboxStore on this shared
   // connection: OutboxStore.markSyncedAndRemove writes to the `synced` table
   // that DedupStore's constructor creates.
@@ -203,7 +205,8 @@ async function main(): Promise<void> {
   // before groupFetchAllParticipating() resolves the whitelist. Processing
   // against an empty whitelist drops real messages as "not whitelisted"
   // (photos queued while the host was off land exactly in that batch). Hold
-  // all message processing until the first whitelist resolution completes.
+  // all message processing until the first whitelist resolution succeeds, even if
+  // that takes another connection: WhatsApp does not send them again.
   const whitelistGate = createGate();
 
   /** Everything that works from a list of the whitelisted groups, once that is known. */
@@ -320,7 +323,6 @@ async function main(): Promise<void> {
       noteWaActivity();
       logger.info('ready — resolving groups');
 
-      let groupsWatched = false;
       await watchWhitelist({
         sock,
         entries: config.whitelist,
@@ -336,28 +338,19 @@ async function main(): Promise<void> {
           );
           // Only here, so a failed lookup never reuses an older whitelist to
           // post. Skipped if a newer connection took over in the meantime.
-          if (currentSock === sock) {
-            reactor?.connect(sock, whitelistJids);
-            // A first lookup that failed: they started with the groups known then.
-            if (groupsWatched) watchGroups(sock);
-          }
+          if (currentSock === sock) reactor?.connect(sock, whitelistJids);
+          whitelistGate.open();
 
           // Dedicated backfill group.
           if (config.backfillGroupJid && !groups.some((g) => g.id === config.backfillGroupJid)) {
             logger.warn({ jid: config.backfillGroupJid }, 'backfill group not among joined groups');
           }
+          if (currentSock === sock) watchGroups(sock);
         },
         // Capture keeps its groups until the next connection, as before: a
         // rename should stop us posting at once, but not cost anyone a photo.
         onRenamed: (resolved) => reactor?.setGroups(sock, resolved.map((g) => g.jid)),
       });
-
-      // Open even if resolution failed — buffered messages then evaluate
-      // against the previous (or empty) whitelist, same as before this gate.
-      whitelistGate.open();
-
-      watchGroups(sock);
-      groupsWatched = true;
     },
     onReconnectScheduled: ({ attempt, delayMs, statusCode }) => {
       if (attempt < alertSettings.reconnectFailures) return;
