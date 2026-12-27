@@ -1,10 +1,10 @@
-import { chmodSync, mkdirSync, mkdtempSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { inspect } from 'node:util';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import makeWASocket from '@whiskeysockets/baileys';
+import makeWASocket, { BufferJSON, initAuthCreds, type AuthenticationState } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { startWaClient } from '../src/wa/client.ts';
 
@@ -31,6 +31,7 @@ async function start(authDir: string): Promise<() => void> {
   return () => void sock.ev.emit('creds.update', {});
 }
 
+const validCreds = (): string => JSON.stringify(initAuthCreds(), BufferJSON.replacer);
 const mode = (path: string) => (statSync(path, { throwIfNoEntry: false })?.mode ?? 0) & 0o777;
 
 it('keeps login files private, including the temporary and backup ones', async () => {
@@ -60,7 +61,7 @@ it('makes login files that other users could read private, and their backups', a
   const dir = join(mkdtempSync(join(tmpdir(), 'auth-files-')), 'auth');
   mkdirSync(dir);
   const creds = join(dir, 'creds.json');
-  writeFileSync(creds, '{}');
+  writeFileSync(creds, validCreds());
   expect([mode(dir), mode(creds)]).toEqual([0o755, 0o644]);
 
   const saveCreds = await start(dir);
@@ -93,4 +94,41 @@ it('reports a damaged creds.json without quoting any of it', async () => {
   expect(err).toMatchObject({ message: expect.stringContaining('npm run pair') });
   // Everything a logger could print: message, stack, cause and other fields.
   expect(inspect(err, { depth: null, showHidden: true })).not.toContain('c2V');
+});
+
+it.each(['null', '{}', '[]', '"text"'])('refuses credentials that are valid JSON but not credentials: %s', async (content) => {
+  const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
+  writeFileSync(join(dir, 'creds.json'), content);
+  await expect(start(dir)).rejects.toThrow('npm run pair');
+  expect(readFileSync(join(dir, 'creds.json'), 'utf8')).toBe(content);
+  // Also as the only backup, which Baileys would read next.
+  writeFileSync(join(dir, 'creds.json'), 'c2VjcmV0');
+  writeFileSync(join(dir, 'creds.json.bak'), content);
+  await expect(start(dir)).rejects.toThrow('npm run pair');
+});
+
+it('still recovers damaged credentials from a good backup', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
+  const creds = validCreds();
+  writeFileSync(join(dir, 'creds.json'), creds.slice(0, 50));
+  writeFileSync(join(dir, 'creds.json.bak'), creds);
+  await start(dir);
+  const { auth } = vi.mocked(makeWASocket).mock.lastCall![0];
+  expect(auth.creds.registrationId).toBe(JSON.parse(creds).registrationId);
+});
+
+it('reports a key damaged while running without quoting any of it, and recovers on restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
+  await start(dir);
+  const read = () => {
+    const { auth } = vi.mocked(makeWASocket).mock.lastCall![0] as { auth: AuthenticationState };
+    return auth.keys.get('app-state-sync-version', ['regular']);
+  };
+  writeFileSync(join(dir, 'app-state-sync-version-regular.json'), 'c2VjcmV0');
+  const err = await Promise.resolve(read()).catch((e: unknown) => e);
+  expect(err).toMatchObject({ message: expect.stringMatching(/app-state-sync-version-regular\.json is damaged; restart/) });
+  expect(inspect(err, { depth: null, showHidden: true })).not.toContain('c2V');
+
+  await start(dir);
+  expect(await read()).toEqual({});
 });

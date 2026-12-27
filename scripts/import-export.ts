@@ -34,6 +34,8 @@ function pickAlbumName(): string {
 }
 
 async function main(): Promise<void> {
+  process.umask(0o077); // as the daemon
+
   const folder = process.argv[2];
   if (!folder || folder.startsWith('--')) {
     logger.error('Usage: npx tsx scripts/import-export.ts <folder> [--album "Name"]');

@@ -105,6 +105,10 @@ npm run pair
 Scan the QR: **WhatsApp → Linked Devices → Link a device**. Auth is saved under `data/auth/`.
 Press `Ctrl+C` once connected.
 
+This step does not ask WhatsApp for older messages, and drops those that arrive while it runs. To
+get the most from `BACKFILL=true`, skip it if you already know your group names or JIDs: start the
+daemon (step 3) and scan the QR in its log instead.
+
 ### 2. Find your group names
 
 ```bash
@@ -136,7 +140,7 @@ All configuration is via environment variables (see `.env.example`):
 | `ALBUM_MODE` | | `per-group` | `per-group` \| `single` \| `none` |
 | `SINGLE_ALBUM_NAME` | | `WhatsApp` | Album name when `ALBUM_MODE=single` |
 | `MEDIA_TYPES` | | `image,video` | Subset of `image,video` |
-| `BACKFILL` | | `true` | Request WhatsApp history sync on link |
+| `BACKFILL` | | `true` | Page back through older messages, and request WhatsApp's full history when the daemon itself is paired (not `npm run pair`) |
 | `WA_AUTH_DIR` | | `./data/auth` | Where Baileys stores auth. Use a directory for nothing else |
 | `DEDUP_DB` | | `./data/synced.db` | sqlite dedup database |
 | `OUTBOX_DIR` | | `./data/outbox` | Where media is staged before upload. Must be a directory used for nothing else: the daemon refuses to start if it is the same as, contains, or sits inside `WA_AUTH_DIR` or the `DEDUP_DB` **file** itself (not just its parent directory — `OUTBOX_DIR=./data/outbox` alongside `DEDUP_DB=./data/synced.db` is the shipped default and stays legal), and it also refuses to start if the directory already has unrelated files in it. Its startup sweep deletes every unrecognised file from this directory, so give it a dedicated, empty directory. |
@@ -228,8 +232,12 @@ WhatsApp's encryption keys move on with every message, so with an old copy the d
 to read new media, and group members unable to read its messages. Any such copy still grants access
 to the linked account: store it as a credential and delete it.
 
+If a login file is damaged, for example by a power loss, the next start renames it to `.damaged` and
+WhatsApp exchanges that key again. Damaged credentials (`creds.json`) stop the daemon instead.
+
 Files the daemon creates are readable only by the user it runs as, and at startup it removes other
-users' access to `WA_AUTH_DIR`.
+users' access to `WA_AUTH_DIR`. Other files from an earlier version, such as the dedup database,
+keep their permissions.
 
 ## Scripts
 

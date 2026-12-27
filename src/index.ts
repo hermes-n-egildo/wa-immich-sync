@@ -36,6 +36,9 @@ function tsSecOf(m: WAMessage): number {
 }
 
 async function main(): Promise<void> {
+  // Before any file is created: they hold login data, group IDs and photos.
+  process.umask(0o077);
+
   const config = loadConfig();
   const { immichUrl, immichApiKey } = loadImmichEnv();
 
