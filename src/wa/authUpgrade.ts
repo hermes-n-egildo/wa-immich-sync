@@ -156,7 +156,9 @@ export async function protectBackups(authDir: string, files: string[]): Promise<
     const path = join(authDir, file);
     if (!existsSync(path)) continue;
     const content = await readJson(path).catch(unlessForbidden);
-    if (file === 'creds.json' ? isCreds(content) : isKeyData(file, content)) continue;
+    const isGroupKey = file.startsWith('sender-key-') && !file.startsWith('sender-key-memory-');
+    const good = isGroupKey ? await (await senderKeyCheck())(content) : file === 'creds.json' ? isCreds(content) : isKeyData(file, content);
+    if (good) continue;
     await rename(path, `${path}.damaged`);
     damaged.push(file);
   }

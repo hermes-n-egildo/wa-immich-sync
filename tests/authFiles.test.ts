@@ -32,6 +32,7 @@ import { writeHeartbeat } from '../src/health/heartbeat.ts';
 import { ensureOutboxDirWritable } from '../src/sync/staging.ts';
 import { UPGRADE_MARKER } from '../src/wa/authUpgrade.ts';
 import { startWaClient, type WaClientOptions } from '../src/wa/client.ts';
+import fixture from './fixtures/baileys6-sender-keys.json' with { type: 'json' };
 import { setDefaultAcl } from './helpers/defaultAcl.ts';
 import { silentWaServer } from './helpers/silentWaServer.ts';
 
@@ -246,7 +247,10 @@ it.each(['creds.json', 'creds.json.bak'])('does not start over unpaired when %s 
   await expect(start(dir)).rejects.toThrow(/is damaged/);
 });
 
-it.each(['{"a', 'null'])('keeps a good backup when a file is damaged while running: %s', async (damaged) => {
+it.each([
+  { damaged: '{"a', damagedCreds: '{"a' },
+  { damaged: 'null', damagedCreds: '{}' },
+])('keeps a good backup when a file is damaged while running: $damaged', async ({ damaged, damagedCreds }) => {
   const warnings = vi.spyOn(logger, 'warn');
   const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
   const creds = validCreds();
@@ -260,19 +264,36 @@ it.each(['{"a', 'null'])('keeps a good backup when a file is damaged while runni
   const key = 'app-state-sync-key-a__b.json';
   const backup = readFileSync(join(dir, `${key}.bak`), 'utf8');
 
-  for (const name of ['creds.json', key]) writeFileSync(join(dir, name), damaged);
+  writeFileSync(join(dir, 'creds.json'), damagedCreds);
+  writeFileSync(join(dir, key), damaged);
   saveCreds();
   await set(3);
   expect(readFileSync(join(dir, `${key}.bak`), 'utf8')).toBe(backup);
   expect(readFileSync(join(dir, 'creds.json.bak'), 'utf8')).toBe(creds);
   expect(readFileSync(join(dir, 'creds.json'), 'utf8')).toBe(creds);
-  for (const name of ['creds.json', key]) {
-    expect(readFileSync(join(dir, `${name}.damaged`), 'utf8')).toBe(damaged);
+  for (const [name, content] of [['creds.json', damagedCreds], [key, damaged]] as const) {
+    expect(readFileSync(join(dir, `${name}.damaged`), 'utf8')).toBe(content);
     expect(warnings).toHaveBeenCalledWith({ damaged: [name] }, expect.any(String));
   }
   // Good files still become the backup.
   await set(4);
   expect(JSON.parse(readFileSync(join(dir, `${key}.bak`), 'utf8'))).toEqual(JSON.parse(JSON.stringify({ keyData: Buffer.of(3) }, BufferJSON.replacer)));
+});
+
+it('keeps a good backup of a group key cut short while running, and leaves other records alone', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
+  await start(dir);
+  const { keys } = (vi.mocked(makeWASocket).mock.lastCall![0] as { auth: AuthenticationState }).auth;
+  const good = JSON.parse(fixture.lid.content, BufferJSON.reviver);
+  const set = () => keys.set({ 'sender-key': { 'g@g.us::1_1::2': good }, 'sender-key-memory': { 'g@g.us': { a: true } } } as never);
+  await set();
+  await set();
+  const [path, memory] = [join(dir, 'sender-key-g@g.us--1_1--2.json'), join(dir, 'sender-key-memory-g@g.us.json')];
+  const text = readFileSync(path, 'utf8');
+  writeFileSync(path, JSON.stringify(Buffer.from('[{"senderKeyId":1,"senderCh'), BufferJSON.replacer));
+  await set();
+  expect(readFileSync(`${path}.bak`, 'utf8')).toBe(text);
+  expect([path, memory].map((file) => existsSync(`${file}.damaged`))).toEqual([true, false]);
 });
 
 it('finishes a save of paired credentials that was interrupted at the end', async () => {
