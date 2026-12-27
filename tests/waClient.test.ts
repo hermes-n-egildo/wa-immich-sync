@@ -89,29 +89,16 @@ describe('startWaClient history filter', () => {
 });
 
 describe('startWaClient sending', () => {
-  it('runs the last check on every message and reuses the group member list', async () => {
-    const checkOutgoing = vi.fn();
-    await startWaClient({
-      authDir: '/tmp/does-not-matter',
-      syncFullHistory: false,
-      logger,
-      onMessage: () => {},
-      checkOutgoing,
-    });
-    const config = sockFactory.mock.calls[0]![0];
+  it('lets the app update a message before it leaves, and always looks up the current members', async () => {
+    const options = { authDir: '/tmp/does-not-matter', syncFullHistory: false, logger, onMessage: () => {} };
     const message = { conversation: 'hi' };
-    expect(config.patchMessageBeforeSending!(message, [])).toBe(message);
-    expect(checkOutgoing).toHaveBeenCalledWith(message);
-    checkOutgoing.mockImplementation(() => {
-      throw new Error('out of date');
-    });
-    expect(() => config.patchMessageBeforeSending!(message, [])).toThrow('out of date');
+    await startWaClient(options);
+    expect(sockFactory.mock.calls[0]![0].patchMessageBeforeSending!(message, [])).toBe(message);
+    // A cached list could still hold someone who has left, and send them the group key.
+    expect(sockFactory.mock.calls[0]![0].cachedGroupMetadata).toBeUndefined();
 
-    const groupMetadata = vi.fn(async (id: string) => ({ id }));
-    Object.assign(sockAt(0), { groupMetadata });
-    await config.cachedGroupMetadata!('1@g.us');
-    await expect(config.cachedGroupMetadata!('1@g.us')).resolves.toEqual({ id: '1@g.us' });
-    expect(groupMetadata).toHaveBeenCalledTimes(1);
+    await startWaClient({ ...options, updateOutgoing: (m) => ({ ...m, conversation: 'new' }) });
+    expect(sockFactory.mock.calls[1]![0].patchMessageBeforeSending!(message, [])).toEqual({ conversation: 'new' });
   });
 });
 

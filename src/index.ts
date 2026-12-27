@@ -110,7 +110,7 @@ async function main(): Promise<void> {
   });
 
   const reactor = startReactions(
-    db,
+    dedupDb,
     { captured: config.reactionEmoji, stored: config.storedReactionEmoji },
     logger,
   );
@@ -267,7 +267,7 @@ async function main(): Promise<void> {
     // message or connection-open counts immediately rather than waiting for
     // the next keepalive.
     onFrame: noteWaActivity,
-    checkOutgoing: reactor?.checkOutgoing,
+    updateOutgoing: reactor?.updateOutgoing,
     onMessage: async (sock, m) => {
       noteWaActivity();
       await whitelistGate.wait();
@@ -423,9 +423,10 @@ async function main(): Promise<void> {
     // waiting for. docker-compose.yml sets `init: true` so this handler gets
     // to run at all when SIGTERM arrives.
     try {
+      reactor?.close();
       dedup.close();
     } catch (err) {
-      logger.warn({ err: (err as Error).message }, 'dedup.close() failed during shutdown');
+      logger.warn({ err: (err as Error).message }, 'closing the database failed during shutdown');
     }
     process.exit(0);
   };

@@ -184,11 +184,13 @@ A reaction confirms a step, but a missing one does not prove a failure:
   late. `npm run status` shows what is still queued.
 
 Reactions are sent one at a time, so a large backlog is marked slowly. A failed
-one is retried, also after a restart, for up to 7 days after the file reached
-Immich. Reactions only go to groups that are currently whitelisted: a group
-renamed so that it no longer matches gets none from that moment, although its
-media is still copied until the next reconnect. Files that come from a chat
-export get none.
+one is retried, also after a restart, for up to 7 days: `⏳` counted from the
+capture, `✅` from the moment the file reached Immich. Reactions only go to groups
+that are whitelisted at that moment. Once the daemon learns that a group was
+renamed and no longer matches, it starts no new ones there, but one it is already
+sending can still arrive, and a member's device can still ask for an earlier one
+again. Media from that group is still copied until the next reconnect. Files that
+come from a chat export get no reactions.
 
 ## Backfill (older media)
 

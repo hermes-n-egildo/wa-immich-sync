@@ -12,7 +12,6 @@ import type { Logger } from '../logger.ts';
 import { startStallWatchdog } from '../util/stallWatchdog.ts';
 import { backoffDelayMs } from '../util/backoff.ts';
 import { restrictAccess, upgradeAuthDir } from './authUpgrade.ts';
-import { createGroupMetadataCache } from './groupMetadataCache.ts';
 
 /**
  * A healthy Baileys link exchanges keepalive frames every ~30s. Total inbound
@@ -73,9 +72,9 @@ export interface WaClientOptions {
   onFrame?: () => void;
   /**
    * Called with every message just before it is encrypted, including when a
-   * member's device asks for one again. Throwing cancels the send.
+   * member's device asks for one again. Returns what to send. Must not throw.
    */
-  checkOutgoing?: (message: proto.IMessage) => void;
+  updateOutgoing?: (message: proto.IMessage) => proto.IMessage;
 }
 
 /**
@@ -123,7 +122,7 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
   const { version } = await fetchLatestBaileysVersion();
   opts.logger.info({ waVersion: version.join('.') }, 'using WhatsApp web version');
 
-  const sock: WASocket = makeWASocket({
+  const sock = makeWASocket({
     version,
     auth: state,
     logger: waLogger,
@@ -135,13 +134,8 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
     shouldSyncHistoryMessage: ({ syncType }) =>
       opts.syncFullHistory || syncType !== proto.HistorySync.HistorySyncType.FULL,
     markOnlineOnConnect: false,
-    cachedGroupMetadata: (jid) => groupMetadata(jid),
-    patchMessageBeforeSending: (message) => {
-      opts.checkOutgoing?.(message);
-      return message;
-    },
+    patchMessageBeforeSending: (message) => opts.updateOutgoing?.(message) ?? message,
   });
-  const groupMetadata = createGroupMetadataCache(sock);
 
   // Every save writes the complete credentials, so a later one makes up for a
   // failed one. Unhandled, the rejection would end the process.

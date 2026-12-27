@@ -1,14 +1,10 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, expect, it } from 'vitest';
 import makeWASocket, { initAuthCreds, type WASocket } from '@whiskeysockets/baileys';
 import pino from 'pino';
-import { AWAIT_SERVER_ACK } from '../src/sync/reactions.ts';
+import { relayAndConfirm } from '../src/sync/reactions.ts';
 import { silentWaServer } from './helpers/silentWaServer.ts';
 
-/**
- * `awaitServerAck` is missing from Baileys' types, so nothing but this test
- * would notice an upgrade dropping it: reactions would then count as delivered
- * the moment they are written to the socket.
- */
+/** Checks relayAndConfirm against the real library, whose ack event is not documented. */
 
 const GROUP = '120363000000000000@g.us';
 const ME = { id: '15550000001:2@s.whatsapp.net', lid: '900000000001:2@lid' };
@@ -17,7 +13,7 @@ afterEach(() => {
   for (const fn of cleanups.splice(0).reverse()) fn();
 });
 
-async function connect(checkOutgoing?: () => void): Promise<WASocket> {
+async function connect(): Promise<WASocket> {
   const store = new Map<string, unknown>();
   const server = await silentWaServer();
   cleanups.push(server.close);
@@ -40,10 +36,6 @@ async function connect(checkOutgoing?: () => void): Promise<WASocket> {
     cachedGroupMetadata: async () =>
       ({ id: GROUP, subject: 'g', owner: undefined, addressingMode: 'lid', participants: [{ id: ME.lid }] }) as never,
     defaultQueryTimeoutMs: 2_000,
-    patchMessageBeforeSending: (message) => {
-      checkOutgoing?.();
-      return message;
-    },
     logger: pino({ level: 'silent' }),
   });
   cleanups.push(() => sock.end(undefined));
@@ -51,17 +43,19 @@ async function connect(checkOutgoing?: () => void): Promise<WASocket> {
   return sock;
 }
 
-function react(sock: WASocket, id: string) {
-  const state = { settled: false };
-  const done = sock
-    .relayMessage(
-      GROUP,
-      { reactionMessage: { key: { remoteJid: GROUP, id: 'A1' }, text: 'X', senderTimestampMs: 1 } },
-      { ...AWAIT_SERVER_ACK, messageId: id, useCachedGroupMetadata: true },
-    )
-    .finally(() => {
-      state.settled = true;
-    });
+const message = { reactionMessage: { key: { remoteJid: GROUP, id: 'A1' }, text: 'X', senderTimestampMs: 1 } };
+
+function react(sock: WASocket, timeoutMs?: number) {
+  const state = { written: false, settled: false, id: '' };
+  const relayMessage: WASocket['relayMessage'] = async (jid, m, opts) => {
+    state.id = opts.messageId!;
+    const id = await sock.relayMessage(jid, m, { ...opts, useCachedGroupMetadata: true });
+    state.written = true;
+    return id;
+  };
+  const done = relayAndConfirm({ ws: sock.ws, relayMessage }, GROUP, message, timeoutMs).finally(() => {
+    state.settled = true;
+  });
   done.catch(() => {});
   return { done, state };
 }
@@ -71,42 +65,38 @@ const ack = (sock: WASocket, id: string, extra = {}) =>
     tag: 'ack',
     attrs: { id, from: GROUP, class: 'message', ...extra },
   });
-const pause = () => new Promise((resolve) => setTimeout(resolve, 300));
 
 it('resolves only when the server accepts the reaction', async () => {
   const sock = await connect();
-  const { done, state } = react(sock, 'R1');
-  await pause();
+  const { done, state } = react(sock);
+  await expect.poll(() => state.written).toBe(true);
+  ack(sock, 'another message');
+  await new Promise((resolve) => setTimeout(resolve, 100));
   expect(state.settled).toBe(false);
-  ack(sock, 'R1');
-  await expect(done).resolves.toBe('R1');
+  ack(sock, state.id);
+  await done;
 });
 
 it('rejects when the server refuses it', async () => {
   const sock = await connect();
-  const { done } = react(sock, 'R2');
-  await pause();
-  ack(sock, 'R2', { error: '479' });
-  await expect(done).rejects.toThrow('Server rejected the message');
+  const { done, state } = react(sock);
+  await expect.poll(() => state.written).toBe(true);
+  ack(sock, state.id, { error: '479' });
+  await expect(done).rejects.toThrow('refused the message (479)');
 });
 
-it('rejects when the server never answers', async () => {
+it('rejects when the server never answers, and stops listening', async () => {
   const sock = await connect();
-  await expect(react(sock, 'R3').done).rejects.toThrow('Timed Out');
+  const before = sock.ws.listenerCount('CB:ack,class:message');
+  await expect(react(sock, 50).done).rejects.toThrow('did not confirm');
+  expect(sock.ws.listenerCount('CB:ack,class:message')).toBe(before);
 });
 
-it('lets the last check cancel a first send and a resend', async () => {
-  const sock = await connect(() => {
-    throw new Error('out of date');
-  });
-  const written = vi.spyOn(sock.ws, 'send');
-  await expect(react(sock, 'R4').done).rejects.toThrow('out of date');
-  // How Baileys answers a device that asks for a message again.
-  const resend = sock.relayMessage(
-    GROUP,
-    { reactionMessage: { key: { remoteJid: GROUP, id: 'A1' }, text: 'X' } },
-    { messageId: 'R4', participant: { jid: '900000000002@lid', count: 1 } },
-  );
-  await expect(resend).rejects.toThrow('out of date');
-  expect(written).not.toHaveBeenCalled();
+it('lets other sends to the group go ahead while it waits for the answer', async () => {
+  const sock = await connect();
+  const { state } = react(sock);
+  await expect.poll(() => state.written).toBe(true);
+  // Answering a member's resend request needs the same lock.
+  await sock.relayMessage(GROUP, message, { messageId: 'OTHER', useCachedGroupMetadata: true });
+  expect(state.settled).toBe(false);
 });

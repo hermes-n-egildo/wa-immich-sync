@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
-import type { MessageRelayOptions, proto, WAMessageKey, WASocket } from '@whiskeysockets/baileys';
+import { generateMessageIDV2, type BinaryNode, type proto, type WAMessageKey, type WASocket } from '@whiskeysockets/baileys';
 import { backoffDelayMs } from '../util/backoff.ts';
+import { openDb } from './db.ts';
 
 type ReactionLogger = {
   info: (...a: unknown[]) => void;
@@ -8,14 +9,49 @@ type ReactionLogger = {
 };
 
 /** The slice of a Baileys WASocket this module needs; narrow so tests can fake it. */
-export type ReactionSock = Pick<WASocket, 'relayMessage'> & { ws: { readonly isOpen: boolean } };
+export type ReactionSock = Pick<WASocket, 'relayMessage'> & {
+  ws: Pick<WASocket['ws'], 'isOpen' | 'on' | 'off'>;
+};
+
+const ACK_EVENT = 'CB:ack,class:message';
 
 /**
- * Makes relayMessage resolve only once WhatsApp's server accepts the message,
- * and reject if it refuses. Baileys supports this but leaves it out of its
- * types, so tests/reactionAck.test.ts checks it against the real library.
+ * Send a message and resolve once WhatsApp's server accepts it; reject if it
+ * refuses or does not answer in time. relayMessage alone resolves when the bytes
+ * are written. Its `awaitServerAck` option is not used because Baileys then holds
+ * the group's send lock while waiting, and a member's resend request that needs
+ * the lock would keep every message queued behind it from arriving.
  */
-export const AWAIT_SERVER_ACK = { awaitServerAck: true } as MessageRelayOptions;
+export async function relayAndConfirm(
+  sock: ReactionSock,
+  jid: string,
+  message: proto.IMessage,
+  timeoutMs = 60_000,
+): Promise<void> {
+  const messageId = generateMessageIDV2();
+  let onAck!: (ack: BinaryNode) => void;
+  let giveUp!: () => void;
+  const answer = new Promise<void>((resolve, reject) => {
+    onAck = ({ attrs }) => {
+      if (attrs.id !== messageId) return;
+      if (attrs.error) reject(new Error(`WhatsApp refused the message (${attrs.error})`));
+      else resolve();
+    };
+    giveUp = () => reject(new Error('WhatsApp did not confirm the message'));
+  });
+  answer.catch(() => {}); // it can fail while relayMessage is still busy
+  let timer: NodeJS.Timeout | undefined;
+  sock.ws.on(ACK_EVENT, onAck);
+  try {
+    await sock.relayMessage(jid, message, { messageId });
+    timer = setTimeout(giveUp, timeoutMs);
+    timer.unref();
+    await answer;
+  } finally {
+    clearTimeout(timer);
+    sock.ws.off(ACK_EVENT, onAck);
+  }
+}
 
 /**
  * `captured`: the media is on this machine's disk and queued.
@@ -38,7 +74,7 @@ interface DueReaction {
  * accepted the last reaction.
  *
  * Which stage a message is at is read from the `synced` and `outbox` tables, so
- * both stores must be constructed first on the same connection.
+ * both stores must be constructed first on the same database.
  *
  * `next_try_at` is NULL while there is nothing to send until the upload
  * finishes. That keeps a long Immich outage cheap: the index skips those rows.
@@ -47,7 +83,7 @@ export class ReactionStore {
   constructor(
     private readonly db: Database.Database,
     readonly emojis: ReactionEmojis,
-    /** How long to keep trying to react to a message already stored in Immich. */
+    /** How long to keep trying each reaction, from the capture or the upload it shows. */
     private readonly retentionMs = 7 * 24 * 60 * 60_000,
   ) {
     this.db.exec(`
@@ -76,11 +112,8 @@ export class ReactionStore {
       );
   }
 
-  /** How far a message has got, or null if the drain gave up on it. */
-  stageOf(messageId: string): ReactionStage | null {
-    if (this.db.prepare('SELECT 1 FROM synced WHERE message_id = ?').get(messageId)) return 'stored';
-    if (this.db.prepare('SELECT 1 FROM outbox WHERE message_id = ?').get(messageId)) return 'captured';
-    return null;
+  isStored(messageId: string): boolean {
+    return this.db.prepare('SELECT 1 FROM synced WHERE message_id = ?').get(messageId) !== undefined;
   }
 
   /**
@@ -92,9 +125,10 @@ export class ReactionStore {
   next(now: number, groupJids: Iterable<string>): DueReaction | null {
     const longestDue = this.db.prepare(
       `SELECT r.message_id AS messageId, r.key_json AS keyJson, r.attempts, r.next_try_at AS dueAt,
-              s.created_at AS storedAt,
-              EXISTS (SELECT 1 FROM outbox o WHERE o.message_id = r.message_id) AS queued
-         FROM reaction_queue r LEFT JOIN synced s ON s.message_id = r.message_id
+              s.created_at AS storedAt, o.created_at AS queuedAt
+         FROM reaction_queue r
+         LEFT JOIN synced s ON s.message_id = r.message_id
+         LEFT JOIN outbox o ON o.message_id = r.message_id
         WHERE r.group_jid = ? AND r.next_try_at <= ?
         ORDER BY r.next_try_at, r.rowid LIMIT 1`,
     );
@@ -109,14 +143,14 @@ export class ReactionStore {
               attempts: number;
               dueAt: number;
               storedAt: number | null;
-              queued: 0 | 1;
+              queuedAt: number | null;
             }
           | undefined;
         if (!row) break;
         const { messageId, attempts, dueAt, storedAt } = row;
         const stage: ReactionStage = storedAt === null ? 'captured' : 'stored';
-        const current = storedAt === null ? row.queued : storedAt >= now - this.retentionMs;
-        if (this.emojis[stage] && current) {
+        const reachedAt = storedAt ?? row.queuedAt;
+        if (this.emojis[stage] && reachedAt !== null && reachedAt >= now - this.retentionMs) {
           if (!first || dueAt < first.dueAt) {
             first = { messageId, key: JSON.parse(row.keyJson) as WAMessageKey, stage, attempts, dueAt };
           }
@@ -170,28 +204,34 @@ export class ReactionStore {
    * Scans the whole queue, so call it rarely. Forgets messages that can no
    * longer get a useful reaction: the drain gave up on them, or they were stored
    * and that is not shown, or was too long ago. Parks those that only wait for
-   * their upload, and wakes any whose upload finished without markStored, as
-   * when the process died between the two.
+   * their upload, because captured is not shown or was too long ago. Wakes any
+   * whose upload finished without markStored, as when the process died between
+   * the two.
+   *
+   * `synced` holds every message ever copied, so look rows up in it one by one
+   * by primary key: a plain IN (SELECT ...) with a date would read all of it.
    */
   tidy(now: number): void {
-    const storedSince = this.emojis.stored ? now - this.retentionMs : Infinity;
+    const since = (stage: ReactionStage) => (this.emojis[stage] ? now - this.retentionMs : Infinity);
+    const queued = 'SELECT 1 FROM outbox o WHERE o.message_id = reaction_queue.message_id';
     this.db
       .prepare(
         `DELETE FROM reaction_queue
-          WHERE message_id NOT IN (SELECT message_id FROM outbox)
-            AND message_id NOT IN (SELECT message_id FROM synced WHERE created_at >= ?)`,
+          WHERE NOT EXISTS (${queued})
+            AND NOT EXISTS (SELECT 1 FROM synced s
+                             WHERE s.message_id = reaction_queue.message_id AND s.created_at >= ?)`,
       )
-      .run(storedSince);
-    if (!this.emojis.captured) {
-      this.db.exec(
+      .run(since('stored'));
+    this.db
+      .prepare(
         `UPDATE reaction_queue SET attempts = 0, next_try_at = NULL
-          WHERE next_try_at IS NOT NULL AND message_id IN (SELECT message_id FROM outbox)`,
-      );
-    }
+          WHERE next_try_at IS NOT NULL AND EXISTS (${queued} AND o.created_at < ?)`,
+      )
+      .run(since('captured'));
     this.db
       .prepare(
         `UPDATE reaction_queue SET next_try_at = ?
-          WHERE next_try_at IS NULL AND message_id NOT IN (SELECT message_id FROM outbox)`,
+          WHERE next_try_at IS NULL AND NOT EXISTS (${queued})`,
       )
       .run(now);
   }
@@ -225,10 +265,10 @@ interface Link {
  * WhatsApp's server to accept each before the next. That keeps the two stages in
  * order and keeps a large backlog from turning into a burst.
  *
- * There is deliberately no timeout here. Baileys queues sends to a group behind
- * each other and cannot cancel one, so giving up on a slow send and starting
- * another would only pile them up. Baileys times out its own steps; if a send
- * still never settles, reactions resume on the next connection.
+ * There is deliberately no timeout on the send itself. Baileys queues sends to a
+ * group behind each other and cannot cancel one, so giving up on a slow send and
+ * starting another would only pile them up. Baileys times out its own steps; if a
+ * send still never settles, reactions resume on the next connection.
  *
  * Except for `track`, nothing here throws or rejects: a missing reaction must
  * not affect capture, upload or the process.
@@ -273,17 +313,13 @@ export function createReactor(deps: ReactorDeps) {
 
   async function send(on: Link, { messageId, key, stage, attempts }: DueReaction): Promise<void> {
     try {
-      // relayMessage, not sendMessage: only this one can wait for the server's
-      // answer. sendMessage resolves once the bytes are written to the socket.
-      await on.sock.relayMessage(
-        key.remoteJid!,
-        { reactionMessage: { key, text: emojis[stage]!, senderTimestampMs: now() } },
-        AWAIT_SERVER_ACK,
-      );
+      await relayAndConfirm(on.sock, key.remoteJid!, {
+        reactionMessage: { key, text: emojis[stage]!, senderTimestampMs: now() },
+      });
     } catch (err) {
       warn(err, 'reaction failed, will retry', { messageId, stage, attempts: attempts + 1 });
       // Taken over by a newer connection, or a later reaction is due by now.
-      if (link !== on || store.stageOf(messageId) !== stage) return;
+      if (link !== on || (stage === 'captured' && store.isStored(messageId))) return;
       const retryInMs = backoffDelayMs(attempts, {
         baseMs: RETRY_BASE_MS,
         maxMs: RETRY_MAX_MS,
@@ -349,19 +385,20 @@ export function createReactor(deps: ReactorDeps) {
       kick();
     },
     /**
-     * The last word before Baileys encrypts a message. Looking up who to send to
-     * takes time, and a member's device can ask for a reaction again much later;
-     * by then its group may be off the whitelist, or `stored` may have replaced
-     * it. Throws to cancel the send.
+     * The last change before Baileys encrypts a message. A member's device can
+     * ask for a `captured` reaction again long after `stored` replaced it, and
+     * would then show the old one, so it gets `stored` instead. Not cancelled:
+     * that would also cancel the other messages the device asked for.
      */
-    checkOutgoing({ reactionMessage }: proto.IMessage): void {
-      if (!reactionMessage) return;
+    updateOutgoing(message: proto.IMessage): proto.IMessage {
+      const { reactionMessage } = message;
+      if (!reactionMessage || !emojis.stored || reactionMessage.text !== emojis.captured) return message;
       const { remoteJid, id } = reactionMessage.key ?? {};
-      if (!link?.groupJids.has(remoteJid ?? '')) throw new Error('the group is not on the whitelist');
-      const onlyWhileQueued = reactionMessage.text === emojis.captured && emojis.captured !== emojis.stored;
-      if (onlyWhileQueued && store.stageOf(`${remoteJid}:${id}`) !== 'captured') {
-        throw new Error('the message is no longer queued');
-      }
+      let outdated = false;
+      attempt(() => {
+        outdated = store.isStored(`${remoteJid}:${id}`);
+      }, 'could not check whether a reaction is out of date');
+      return outdated ? { ...message, reactionMessage: { ...reactionMessage, text: emojis.stored } } : message;
     },
     stop(): void {
       stopped = true;
@@ -370,16 +407,30 @@ export function createReactor(deps: ReactorDeps) {
   };
 }
 
-/** Reactions are optional: when they cannot start, capture and upload still must. */
+/**
+ * How long a reaction write may wait for another process that is writing to the
+ * database. SQLite waits on the main thread, so the default of 5 s would stop
+ * the whole daemon for that long.
+ */
+const BUSY_TIMEOUT_MS = 100;
+
+/**
+ * Reactions are optional: when they cannot start, capture and upload still must.
+ * They get their own connection for the short timeout above. `close` it last.
+ */
 export function startReactions(
-  db: Database.Database,
+  dbPath: string,
   emojis: ReactionEmojis,
   logger: ReactionLogger,
-): ReturnType<typeof createReactor> | undefined {
+): (ReturnType<typeof createReactor> & { close: () => void }) | undefined {
   if (!emojis.captured && !emojis.stored) return undefined;
+  let db: Database.Database | undefined;
   try {
-    return createReactor({ store: new ReactionStore(db, emojis), logger });
+    db = openDb(dbPath, BUSY_TIMEOUT_MS);
+    const opened = db;
+    return { ...createReactor({ store: new ReactionStore(db, emojis), logger }), close: () => void opened.close() };
   } catch (err) {
+    db?.close();
     logger.warn({ err: err instanceof Error ? err.message : String(err) }, 'reactions are off: could not start them');
     return undefined;
   }

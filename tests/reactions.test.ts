@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,7 +10,7 @@ import { DedupStore } from '../src/sync/dedupStore.ts';
 import { startDrain } from '../src/sync/drain.ts';
 import { createIngest } from '../src/sync/ingest.ts';
 import { OutboxStore } from '../src/sync/outboxStore.ts';
-import { AWAIT_SERVER_ACK, createReactor, ReactionStore, startReactions, type ReactionEmojis, type ReactorDeps } from '../src/sync/reactions.ts';
+import { createReactor, ReactionStore, startReactions, type ReactionEmojis, type ReactorDeps } from '../src/sync/reactions.ts';
 
 const G = 'g@g.us';
 const DAY = 24 * 60 * 60_000;
@@ -21,15 +22,20 @@ afterEach(() => {
 });
 
 function fakeSock() {
-  const ws = { isOpen: true };
+  const ws = Object.assign(new EventEmitter(), { isOpen: true });
   const relayMessage = vi.fn(async (..._a: unknown[]): Promise<unknown> => 'id');
+  /** The server accepts whatever relayMessage manages to send. */
+  const send = async (jid: unknown, message: unknown, opts: { messageId: string }) => {
+    await relayMessage(jid, message, opts);
+    ws.emit('CB:ack,class:message', { attrs: { id: opts.messageId } });
+  };
   /** Every reaction sent, as "message id + emoji". */
   const sent = () =>
     relayMessage.mock.calls.map(([, m]) => {
       const r = (m as { reactionMessage: { key: { id: string }; text: string } }).reactionMessage;
       return r.key.id + r.text;
     });
-  return { ws, relayMessage, sent, sock: { ws, relayMessage } as never };
+  return { ws, relayMessage, sent, sock: { ws, relayMessage: send } as never };
 }
 
 function setup(
@@ -58,7 +64,7 @@ function setup(
       fileName: 'a.jpg',
       mimeType: 'image/jpeg',
       capturedAt: 1,
-      createdAt: 1,
+      createdAt: clock.at,
     });
     reactor.track(`${jid}:${id}`, key(id, jid));
   };
@@ -129,7 +135,7 @@ describe('progress reactions', () => {
     expect(wa.relayMessage).toHaveBeenCalledWith(
       G,
       { reactionMessage: { key: key(), text: '⏳', senderTimestampMs: s.clock.at } },
-      AWAIT_SERVER_ACK,
+      expect.anything(),
     );
 
     at += 60_000;
@@ -349,44 +355,60 @@ describe('progress reactions', () => {
     expect(wa.sent().indexOf('RETRY⏳', 1)).toBeLessThan(3);
   });
 
-  it('cancels a captured reaction when the upload finishes while it is being prepared', async () => {
+  it('sends stored instead when a device asks for an outdated captured reaction again', () => {
     const s = setup();
-    const wa = fakeSock();
-    const written: string[] = [];
-    let prepared: Promise<unknown> = Promise.resolve();
-    // As Baileys does: look up who to send to, then run the last check.
-    wa.relayMessage.mockImplementation(async (_jid, message) => {
-      await prepared;
-      s.reactor.checkOutgoing(message as never);
-      written.push((message as { reactionMessage: { text: string } }).reactionMessage.text);
-    });
-    let release!: (_?: unknown) => void;
-    prepared = new Promise((resolve) => (release = resolve));
-    s.reactor.connect(wa.sock, [G]);
+    const message = (text: string, id = 'A1') => ({ reactionMessage: { key: key(id), text, senderTimestampMs: 5 } });
     s.capture();
-    await settle();
+    s.capture('A2');
+    expect(s.reactor.updateOutgoing(message('⏳'))).toEqual(message('⏳'));
     s.sync();
-    release();
-    await settle();
-    // Without waiting for a retry time.
-    expect(written).toEqual(['✅']);
+    expect(s.reactor.updateOutgoing(message('⏳'))).toEqual(message('✅'));
+    expect(s.reactor.updateOutgoing(message('⏳', 'A2'))).toEqual(message('⏳', 'A2'));
+    for (const other of [message('✅'), { conversation: 'summary' }]) expect(s.reactor.updateOutgoing(other)).toBe(other);
+    // Never in the way of a send, not even without a database.
+    s.db.close();
+    expect(s.reactor.updateOutgoing(message('⏳'))).toEqual(message('⏳'));
   });
 
-  it('refuses at the last moment what is out of date, also when a device asks for it again', async () => {
-    const s = setup();
-    const message = (text: string, id = 'A1', jid = G) => ({ reactionMessage: { key: key(id, jid), text } });
+  it('leaves captured in place when stored is not shown', () => {
+    const s = setup({ emojis: { captured: '⏳' } });
     s.capture();
-    expect(() => s.reactor.checkOutgoing(message('⏳'))).toThrow('whitelist');
-    const wa = fakeSock();
-    s.reactor.connect(wa.sock, [G]);
-    expect(() => s.reactor.checkOutgoing(message('⏳'))).not.toThrow();
-    expect(() => s.reactor.checkOutgoing(message('⏳', 'A1', 'other@g.us'))).toThrow('whitelist');
     s.sync();
-    expect(() => s.reactor.checkOutgoing(message('⏳'))).toThrow('no longer queued');
-    expect(() => s.reactor.checkOutgoing(message('✅'))).not.toThrow();
-    s.reactor.setGroups(wa.sock, []);
-    expect(() => s.reactor.checkOutgoing(message('✅'))).toThrow('whitelist');
-    expect(() => s.reactor.checkOutgoing({ conversation: 'summary' })).not.toThrow();
+    const message = { reactionMessage: { key: key(), text: '⏳' } };
+    expect(s.reactor.updateOutgoing(message)).toBe(message);
+  });
+
+  it('gives up on captured after seven days, but still shows stored later', async () => {
+    const s = setup();
+    const wa = fakeSock();
+    wa.relayMessage.mockRejectedValue(new Error('Server rejected the message'));
+    s.reactor.connect(wa.sock, [G]);
+    s.capture();
+    await settle();
+    s.clock.at += 7 * DAY + 1000;
+    await settle();
+    s.reactor.connect(wa.sock, [G]);
+    await settle();
+    expect(wa.sent()).toEqual(['A1⏳']);
+    wa.relayMessage.mockResolvedValue('id');
+    vi.spyOn(Date, 'now').mockReturnValue(s.clock.at); // the outbox records when the upload finished
+    s.sync();
+    vi.mocked(Date.now).mockRestore();
+    await settle();
+    expect(wa.sent()).toEqual(['A1⏳', 'A1✅']);
+  });
+
+  it('never reads the whole sync history to clean up', () => {
+    const s = setup();
+    const prepare = vi.spyOn(s.db, 'prepare');
+    s.store.tidy(s.clock.at);
+    const statements = prepare.mock.calls.map(([sql]) => sql);
+    prepare.mockRestore();
+    const plan = statements.flatMap(
+      (sql) => s.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...Array(sql.split('?').length - 1).fill(0)) as { detail: string }[],
+    );
+    expect(plan.some(({ detail }) => detail.startsWith('SEARCH s '))).toBe(true);
+    expect(plan.filter(({ detail }) => /^SCAN (?!reaction_queue)/.test(detail))).toEqual([]);
   });
 
   it('shows nothing once the seven days are over, even between cleanups', async () => {
@@ -529,13 +551,37 @@ describe('progress reactions', () => {
     expect(() => s.reactor.stored('A1')).not.toThrow();
   });
 
+  /** A database file with the tables reactions depend on. */
+  function dbFile() {
+    const file = join(mkdtempSync(join(tmpdir(), 'reactions-test-')), 'synced.db');
+    const db = openDb(file);
+    new DedupStore(db);
+    new OutboxStore(db);
+    return { file, db };
+  }
+
   it('turns itself off, without throwing, when its table cannot be created', () => {
     const logger = { info: vi.fn(), warn: vi.fn() };
-    const db = openDb(':memory:');
-    db.pragma('query_only = ON');
-    expect(startReactions(db, { captured: '⏳' }, logger)).toBeUndefined();
+    const { file, db } = dbFile();
+    db.exec('CREATE TABLE reaction_queue_due (x)'); // the name its index needs
+    expect(startReactions(file, { captured: '⏳' }, logger)).toBeUndefined();
     expect(logger.warn).toHaveBeenCalledOnce();
-    expect(startReactions(db, {}, logger)).toBeUndefined();
+    expect(startReactions(file, {}, logger)).toBeUndefined();
     expect(logger.warn).toHaveBeenCalledOnce();
+    db.close();
+  });
+
+  it('gives up quickly when another process is writing to the database', () => {
+    const { file, db } = dbFile();
+    const reactor = startReactions(file, { captured: '⏳' }, { info: vi.fn(), warn: vi.fn() })!;
+    stops.push(reactor.stop);
+    db.exec('BEGIN IMMEDIATE');
+    const start = performance.now();
+    expect(() => reactor.track(`${G}:A1`, key())).toThrow('locked');
+    expect(performance.now() - start).toBeLessThan(1_000);
+    db.exec('ROLLBACK');
+    expect(() => reactor.track(`${G}:A1`, key())).not.toThrow();
+    reactor.close();
+    db.close();
   });
 });

@@ -22,13 +22,16 @@ vi.mock('@whiskeysockets/baileys', async (importOriginal) => ({
 }));
 
 function fakeSock() {
+  const ws = Object.assign(new EventEmitter(), { isOpen: true });
   return {
     groupFetchAllParticipating: vi.fn(async (): Promise<unknown> => ({ [G]: { id: G, subject: 'Family' } })),
-    relayMessage: vi.fn(async () => 'id'),
+    relayMessage: vi.fn(async (_jid: string, _message: unknown, { messageId }: { messageId: string }) => {
+      setImmediate(() => ws.emit('CB:ack,class:message', { attrs: { id: messageId } }));
+    }),
     sendMessage: vi.fn(async () => undefined),
     updateMediaMessage: vi.fn(),
     ev: new EventEmitter(),
-    ws: { isOpen: true },
+    ws,
   };
 }
 const photo = (id: string) =>
@@ -121,7 +124,7 @@ it('captures and backfills once a late whitelist lookup succeeds, with reactions
   vi.stubEnv('STORED_REACTION_EMOJI', '');
   vi.stubEnv('BACKFILL', 'true');
   const opts = await boot();
-  expect(opts.checkOutgoing).toBeUndefined();
+  expect(opts.updateOutgoing).toBeUndefined();
   const sock = fakeSock();
   let lookUpAgain!: () => void;
   const { setTimeout: realSetTimeout } = globalThis;
@@ -144,12 +147,15 @@ it('captures and backfills once a late whitelist lookup succeeds, with reactions
   db.close();
 });
 
-it('checks reactions once more before they leave, and starts backfill once per connection', async () => {
+it('updates resent reactions, and starts backfill once per connection', async () => {
   vi.stubEnv('BACKFILL', 'true');
   const opts = await boot();
   await opts.onReady(fakeSock());
   expect(mocks.startBackfill).toHaveBeenCalledTimes(1);
-  const reaction = (jid: string) => ({ reactionMessage: { key: { remoteJid: jid, id: 'A1' }, text: '✅' } });
-  expect(() => opts.checkOutgoing!(reaction(G))).not.toThrow();
-  expect(() => opts.checkOutgoing!(reaction('other@g.us'))).toThrow('whitelist');
+  const reaction = (text: string) => ({ reactionMessage: { key: { remoteJid: G, id: 'A1' }, text } });
+  expect(opts.updateOutgoing!(reaction('⏳'))).toEqual(reaction('⏳'));
+  const db = new Database(join(dir, 'synced.db'));
+  db.prepare("INSERT INTO synced (message_id, group_jid, status, created_at) VALUES (?, ?, 'created', 1)").run(`${G}:A1`, G);
+  db.close();
+  expect(opts.updateOutgoing!(reaction('⏳'))).toEqual(reaction('✅'));
 });
