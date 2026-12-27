@@ -1,0 +1,200 @@
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import makeWASocket, {
+  addTransactionCapability,
+  Curve,
+  DEFAULT_CONNECTION_CONFIG,
+  generateSignalPubKey,
+  proto,
+  useMultiFileAuthState,
+  type AuthenticationCreds,
+  type SignalKeyStore,
+} from '@whiskeysockets/baileys';
+import pino from 'pino';
+import { UPGRADE_MARKER, upgradeAuthDir } from '../src/wa/authUpgrade.ts';
+import fixture from './fixtures/baileys6-sender-keys.json' with { type: 'json' };
+import { silentWaServer } from './helpers/silentWaServer.ts';
+
+const GROUP = '120363000000000000@g.us';
+const LID_COPY = fixture.lid.fileName.replace(/--(\d+)--/, '--$1_1--');
+const logger = pino({ level: 'silent' });
+
+const cleanups: (() => void)[] = [];
+afterEach(() => {
+  for (const fn of cleanups.splice(0).reverse()) fn();
+});
+
+function authDir(files: Record<string, string> = {}): string {
+  const dir = mkdtempSync(join(tmpdir(), 'auth-upgrade-'));
+  for (const [name, content] of Object.entries(files)) writeFileSync(join(dir, name), content);
+  return dir;
+}
+
+function repository(state: { creds: AuthenticationCreds; keys: SignalKeyStore }) {
+  const keys = addTransactionCapability(state.keys, logger, DEFAULT_CONNECTION_CONFIG.transactionOpts);
+  return DEFAULT_CONNECTION_CONFIG.makeSignalRepository({ creds: state.creds, keys }, logger);
+}
+
+/** Real Baileys 7 decryption of a message queued before the upgrade. */
+async function decryptQueued(dir: string, authorJid: string, ciphertext: string): Promise<string> {
+  const { state } = await useMultiFileAuthState(dir);
+  const plain = await repository(state).decryptGroupMessage({
+    group: GROUP,
+    authorJid,
+    msg: Buffer.from(ciphertext, 'base64'),
+  });
+  return Buffer.from(plain).toString();
+}
+
+describe('received group keys', () => {
+  it.each([
+    { kind: 'LID', saved: fixture.lid, author: '900000000002:3@lid' },
+    { kind: 'hosted LID', saved: fixture.hostedLid, author: '900000000004:99@hosted.lid' },
+  ])('lets Baileys 7 decrypt a $kind message with a key saved by 6.7.23', async ({ saved, author }) => {
+    const dir = authDir({ [saved.fileName]: saved.content });
+    await expect(decryptQueued(dir, author, saved.queuedCiphertext)).rejects.toMatchObject({ code: 'NO_SESSION' });
+    expect(await upgradeAuthDir(dir)).toBe(true);
+    expect(await decryptQueued(dir, author, saved.queuedCiphertext)).toBe('queued photo');
+  });
+
+  it.each(['', '.bak'])('keeps the key 7.x already has (as "<key>%s")', async (suffix) => {
+    const dir = authDir({ [fixture.lid.fileName]: '"old"', [`${LID_COPY}${suffix}`]: '"new"' });
+    await upgradeAuthDir(dir);
+    const { state } = await useMultiFileAuthState(dir);
+    const id = `${GROUP}::900000000002_1::3`;
+    expect(await state.keys.get('sender-key', [id])).toEqual({ [id]: 'new' });
+  });
+
+  it('recovers from being interrupted halfway through a copy', async () => {
+    const dir = authDir({
+      [fixture.lid.fileName]: fixture.lid.content,
+      [`${LID_COPY}.tmp`]: fixture.lid.content.slice(0, 40),
+    });
+    await upgradeAuthDir(dir);
+    expect(await decryptQueued(dir, '900000000002:3@lid', fixture.lid.queuedCiphertext)).toBe('queued photo');
+    expect(existsSync(join(dir, `${LID_COPY}.tmp`))).toBe(false);
+  });
+
+  it('accepts a new key from a sender whose saved key was damaged', async () => {
+    const author = '15550000002:1@s.whatsapp.net';
+    const damaged = `sender-key-${GROUP}--15550000002--1.json`;
+    const dir = authDir({ [damaged]: fixture.lid.content.slice(0, 40) });
+    await upgradeAuthDir(dir);
+    expect(existsSync(join(dir, `${damaged}.damaged`))).toBe(true);
+
+    const sender = repository((await useMultiFileAuthState(authDir())).state);
+    const sent = await sender.encryptGroupMessage({ group: GROUP, meId: author, data: Buffer.from('new photo') });
+    const receiver = repository((await useMultiFileAuthState(dir)).state);
+    await receiver.processSenderKeyDistributionMessage({
+      item: { groupId: GROUP, axolotlSenderKeyDistributionMessage: sent.senderKeyDistributionMessage },
+      authorJid: author,
+    });
+    const plain = await receiver.decryptGroupMessage({ group: GROUP, authorJid: author, msg: sent.ciphertext });
+    expect(Buffer.from(plain).toString()).toBe('new photo');
+  });
+
+  it('sets aside any other damaged file, but never creds.json', async () => {
+    const dir = authDir({ 'session-1.0.json': '{"a', 'creds.json': '{"a' });
+    await upgradeAuthDir(dir);
+    expect(readdirSync(dir).sort()).toEqual([UPGRADE_MARKER, 'creds.json', 'session-1.0.json.damaged'].sort());
+  });
+});
+
+describe('our own group key', () => {
+  it('reaches members that 6.x had recorded as already having it', async () => {
+    const me = { id: '15550000001:2@s.whatsapp.net', lid: '900000000001:2@lid' };
+    const bobJid = '900000000002:3@lid';
+    const memory = JSON.stringify({ [bobJid]: true });
+    const dir = authDir({
+      [fixture.own.fileName]: fixture.own.content,
+      [`sender-key-memory-${GROUP}.json`]: memory,
+      [`sender-key-memory-${GROUP}.json.bak`]: memory,
+    });
+    await upgradeAuthDir(dir);
+
+    const { state } = await useMultiFileAuthState(dir);
+    state.creds.me = me;
+    const server = await silentWaServer();
+    cleanups.push(server.close);
+    const sock = makeWASocket({
+      waWebSocketUrl: server.url,
+      auth: state,
+      cachedGroupMetadata: async () =>
+        ({
+          id: GROUP,
+          subject: 'g',
+          owner: undefined,
+          addressingMode: 'lid',
+          participants: [{ id: me.lid }, { id: bobJid }],
+        }) as never,
+      logger,
+    });
+    cleanups.push(() => void sock.end(undefined));
+    await expect.poll(() => sock.ws.isOpen, { timeout: 2_000 }).toBe(true);
+
+    const bob = (await useMultiFileAuthState(authDir())).state;
+    const preKey = Curve.generateKeyPair();
+    await bob.keys.set({ 'pre-key': { 1: preKey } });
+    await sock.signalRepository.injectE2ESession({
+      jid: bobJid,
+      session: {
+        registrationId: bob.creds.registrationId,
+        identityKey: generateSignalPubKey(bob.creds.signedIdentityKey.public),
+        signedPreKey: {
+          keyId: bob.creds.signedPreKey.keyId,
+          publicKey: generateSignalPubKey(bob.creds.signedPreKey.keyPair.public),
+          signature: bob.creds.signedPreKey.signature,
+        },
+        preKey: { keyId: 1, publicKey: generateSignalPubKey(preKey.public) },
+      },
+    });
+
+    const toDevice = vi.spyOn(sock.signalRepository, 'encryptMessage');
+    const toGroup = vi.spyOn(sock.signalRepository, 'encryptGroupMessage');
+    await sock.relayMessage(GROUP, { conversation: 'summary' }, { useCachedGroupMetadata: true });
+
+    // What went out is enough for the member to read the message.
+    expect(toDevice.mock.calls.map(([{ jid }]) => jid)).toEqual([bobJid]);
+    const key = await toDevice.mock.results[0]!.value;
+    const message = await toGroup.mock.results[0]!.value;
+    const reader = repository(bob);
+    const unpad = (data: Uint8Array) => proto.Message.decode(data.subarray(0, data.length - data.at(-1)!));
+    const { senderKeyDistributionMessage } = unpad(
+      await reader.decryptMessage({ jid: me.lid, type: key.type, ciphertext: key.ciphertext }),
+    );
+    await reader.processSenderKeyDistributionMessage({ item: senderKeyDistributionMessage!, authorJid: me.lid });
+    const plain = await reader.decryptGroupMessage({ group: GROUP, authorJid: me.lid, msg: message.ciphertext });
+    expect(unpad(plain).conversation).toBe('summary');
+  });
+});
+
+describe('upgradeAuthDir', () => {
+  it('runs once, leaving later 7.x data alone', async () => {
+    const dir = authDir({ [fixture.lid.fileName]: fixture.lid.content });
+    expect(await upgradeAuthDir(dir)).toBe(true);
+    const memory = join(dir, `sender-key-memory-${GROUP}.json`);
+    writeFileSync(memory, '{}');
+    expect(await upgradeAuthDir(dir)).toBe(false);
+    expect(readFileSync(memory, 'utf8')).toBe('{}');
+  });
+
+  it('touches nothing else, and accepts a directory that does not exist yet', async () => {
+    const files = { 'creds.json': '{}', 'session-1.0.json': '{}' };
+    const dir = authDir(files);
+    await upgradeAuthDir(dir);
+    expect(readdirSync(dir).sort()).toEqual([UPGRADE_MARKER, ...Object.keys(files)].sort());
+    expect(await upgradeAuthDir(join(dir, 'new'))).toBe(true);
+  });
+
+  // Root ignores directory permissions.
+  it.skipIf(process.getuid?.() === 0)('is retried after a failure', async () => {
+    const dir = authDir({ [fixture.lid.fileName]: fixture.lid.content });
+    chmodSync(dir, 0o555);
+    await expect(upgradeAuthDir(dir)).rejects.toMatchObject({ code: 'EACCES' });
+    chmodSync(dir, 0o755);
+    expect(await upgradeAuthDir(dir)).toBe(true);
+    expect(existsSync(join(dir, LID_COPY))).toBe(true);
+  });
+});

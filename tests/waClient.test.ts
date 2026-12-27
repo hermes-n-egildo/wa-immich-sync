@@ -29,7 +29,10 @@ vi.mock('@whiskeysockets/baileys', () => ({
   useMultiFileAuthState: vi.fn(async () => ({ state: {}, saveCreds: vi.fn() })),
 }));
 // Real file I/O does not advance with fake timers; covered by its own test.
-vi.mock('../src/wa/legacySenderKeys.ts', () => ({ copyLegacySenderKeys: vi.fn(async () => 0) }));
+vi.mock('../src/wa/authUpgrade.ts', () => ({
+  restrictAccess: vi.fn(async () => {}),
+  upgradeAuthDir: vi.fn(async () => false),
+}));
 
 interface FakeSock {
   ev: EventEmitter;
