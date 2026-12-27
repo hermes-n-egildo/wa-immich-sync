@@ -15,7 +15,8 @@ export interface WhitelistWatchOptions {
   /**
    * A group was renamed since the connection opened. Lists the groups from
    * onResolved that match now. If that happened during the lookup, it is called
-   * right after onResolved, before any other work gets a turn. One that only starts to match is left for the next connection.
+   * right after onResolved, before any other work gets a turn. One that only
+   * starts to match is left for the next connection.
    */
   onRenamed: (resolved: GroupConfig[]) => void;
   retryBaseMs?: number;
@@ -33,37 +34,39 @@ export async function watchWhitelist(opts: WhitelistWatchOptions): Promise<void>
   const { sock, entries, logger } = opts;
   let found: GroupInfo[] | null = null;
   let matched = new Set<string>();
-  /** The latest name of each group renamed on this connection. */
-  const renamed = new Map<string, string>();
+  /** The latest known name of each group, and when it got it (seconds, WhatsApp's clock). */
+  const names = new Map<string, { subject: string; since: number }>();
+  // While catching up after being offline, old renames can arrive after newer ones.
+  const learn = (id: string, subject: string, since: number): void => {
+    if (since >= (names.get(id)?.since ?? 0)) names.set(id, { subject, since });
+  };
 
   // The notification itself, not Baileys' groups.update event: that can be held
   // back and then merged with the list from a lookup, which loses the new name.
   sock.ws.on('CB:notification', (node: BinaryNode) => {
     const subject = getBinaryNodeChild(node, 'subject')?.attrs.subject;
     if (node.attrs.type !== 'w:gp2' || !node.attrs.from || subject === undefined) return;
-    renamed.set(jidNormalizedUser(node.attrs.from), subject);
-    if (found) reportRenames(found);
+    learn(jidNormalizedUser(node.attrs.from), subject, Number(node.attrs.t ?? Date.now() / 1000));
+    if (found) reportNames(found);
   });
 
-  // A lookup's answer can be older than a rename that arrived before it. If it is
-  // newer instead, the notification of that later name is still on its way.
-  function reportRenames(groups: GroupInfo[]): void {
-    const current = groups.map(({ id, subject }) => ({ id, subject: renamed.get(id) ?? subject }));
+  function reportNames(groups: GroupInfo[]): void {
+    const current = groups.map(({ id, subject }) => ({ id, subject: names.get(id)?.subject ?? subject }));
     opts.onRenamed(resolveWhitelist(current, entries).resolved.filter((g) => matched.has(g.jid)));
   }
 
   async function lookup(attempt: number): Promise<void> {
     try {
-      const groups = Object.values(await sock.groupFetchAllParticipating()).map(({ id, subject }) => ({
-        id,
-        subject,
-      }));
+      const answer = Object.values(await sock.groupFetchAllParticipating());
+      const groups = answer.map(({ id, subject }) => ({ id, subject }));
       const { resolved, warnings } = resolveWhitelist(groups, entries);
       for (const w of warnings) logger.warn({ warning: w }, 'whitelist');
       found = groups;
       matched = new Set(resolved.map((g) => g.jid));
       opts.onResolved(resolved, groups);
-      if (renamed.size > 0) reportRenames(groups);
+      // The answer can be older than a rename that arrived before it.
+      for (const { id, subject, subjectTime } of answer) learn(id, subject, subjectTime || 0);
+      if (groups.some(({ id, subject }) => names.get(id)?.subject !== subject)) reportNames(groups);
     } catch (err) {
       const retryInMs = backoffDelayMs(attempt, {
         baseMs: opts.retryBaseMs ?? RETRY_BASE_MS,

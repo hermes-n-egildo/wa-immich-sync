@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import pino from 'pino';
 import makeWASocket from '@whiskeysockets/baileys';
 import { startWaClient } from '../src/wa/client.ts';
+import { openLogin } from '../src/wa/login.ts';
 
 /**
  * startWaClient's only previous test constructed a WaClientOptions object
@@ -99,6 +100,17 @@ describe('startWaClient sending', () => {
     await startWaClient({ ...options, updateOutgoing: (m) => ({ ...m, conversation: 'new' }) });
     expect(sockFactory.mock.calls[1]![0].patchMessageBeforeSending!(message, [])).toEqual({ conversation: 'new' });
   });
+});
+
+it('ends the connection and tells the app when the login data fails', async () => {
+  const onLoginFailure = vi.fn();
+  vi.mocked(openLogin).mockClear();
+  await startWaClient({ authDir: '/tmp/does-not-matter', syncFullHistory: false, logger, onMessage: () => {}, onLoginFailure });
+  expect(onLoginFailure).not.toHaveBeenCalled();
+  vi.mocked(openLogin).mock.calls[0]![2]();
+  await Promise.resolve();
+  expect(onLoginFailure).toHaveBeenCalledOnce();
+  expect(sockAt(0).end).toHaveBeenCalledOnce();
 });
 
 describe('startWaClient reconnect scheduling', () => {

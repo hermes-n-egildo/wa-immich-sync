@@ -70,6 +70,8 @@ export interface WaClientOptions {
    * silence, so a genuinely dead link lets this go stale too.
    */
   onFrame?: () => void;
+  /** The login data could not be read or saved during a connection, which ends it. */
+  onLoginFailure?: () => void;
   /**
    * Called with every message just before it is encrypted, including when a
    * member's device asks for one again. Returns what to send. Must not throw.
@@ -101,6 +103,7 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
   const { state, saveCreds } = await openLogin(opts.authDir, opts.logger, () => {
     reconnectAttempt = opts.reconnectAttempt ?? 0;
     queueMicrotask(() => void sock.end(new Error('login data unusable')));
+    opts.onLoginFailure?.();
   });
   const sock = makeWASocket({
     version,

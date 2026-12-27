@@ -189,7 +189,8 @@ A reaction confirms a step, but a missing one does not prove a failure:
 
 Reactions are sent one at a time, so a large backlog is marked slowly. A failed
 one is retried, also after a restart, for up to 7 days: `⏳` counted from the
-capture, `✅` from the moment the file reached Immich. Reactions only go to groups
+capture, `✅` from the moment the file reached Immich. If the WhatsApp login data
+cannot be read or saved, reactions pause for an hour. Reactions only go to groups
 that are whitelisted at that moment. Once the daemon learns that a group was
 renamed and no longer matches, it starts no new ones there, but one it is already
 sending can still arrive, and a member's device can still ask for an earlier one

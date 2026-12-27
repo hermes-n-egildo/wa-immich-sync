@@ -206,30 +206,26 @@ export class ReactionStore {
       .run(nextTryAt, messageId);
   }
 
-  /** A new connection is a fresh chance: failures on the old one say nothing about it. */
-  resetBackoff(now: number, groupJids: Iterable<string>): void {
-    const reset = this.db.prepare(
-      'UPDATE reaction_queue SET attempts = 0, next_try_at = ? WHERE group_jid = ? AND next_try_at > ?',
-    );
-    for (const jid of groupJids) reset.run(now, jid, now);
-  }
-
   remove(messageId: string): void {
     this.db.prepare('DELETE FROM reaction_queue WHERE message_id = ?').run(messageId);
   }
 
   /**
    * Cleans up the first rows after rowid `after`. Returns where to go on, or null
-   * at the end of the queue. Forgets messages that can no longer get a useful reaction: the drain gave up on them, or they were
-   * uploaded and their last reaction is too late. Parks those that only wait for
-   * their upload, because captured is not shown or is too late, or forgets them
-   * if stored is not shown either. Wakes any whose upload finished without
-   * markStored, as when the process died between the two.
+   * at the end of the queue.
+   *
+   * Forgets messages that can no longer get a useful reaction: the drain gave up
+   * on them, or they were uploaded and their last reaction is too late. Parks
+   * those that only wait for their upload, because captured is not shown or is
+   * too late, or forgets them if stored is not shown either. Wakes any whose
+   * upload finished without markStored, as when the process died between the two.
    *
    * `synced` holds every message ever copied, so look rows up in it one by one
    * by primary key: a plain IN (SELECT ...) with a date would read all of it.
+   *
+   * `retryNow` makes failed reactions due at once.
    */
-  tidy(now: number, after = 0): number | null {
+  tidy(now: number, after = 0, retryNow = false): number | null {
     const { last, count } = this.db
       .prepare(
         `SELECT MAX(id) AS last, COUNT(*) AS count
@@ -237,14 +233,19 @@ export class ReactionStore {
       )
       .get(after, TIDY_ROWS) as { last: number | null; count: number };
     if (last === null) return null;
-    this.db.transaction(() => this.tidyRows(now, after, last))();
+    this.db.transaction(() => this.tidyRows(now, after, last, retryNow))();
     return count < TIDY_ROWS ? null : last;
   }
 
-  private tidyRows(now: number, after: number, last: number): void {
+  private tidyRows(now: number, after: number, last: number, retryNow: boolean): void {
     const oldest = now - this.retentionMs;
     const these = 'reaction_queue.rowid > ? AND reaction_queue.rowid <= ?';
     const queued = 'SELECT 1 FROM outbox o WHERE o.message_id = reaction_queue.message_id';
+    if (retryNow) {
+      this.db
+        .prepare(`UPDATE reaction_queue SET attempts = 0, next_try_at = ? WHERE ${these} AND next_try_at > ?`)
+        .run(now, after, last, now);
+    }
     this.db
       .prepare(
         `DELETE FROM reaction_queue
@@ -320,7 +321,11 @@ export function createReactor(deps: ReactorDeps) {
   let scheduled = false;
   let stopped = false;
   let tidiedAt = 0;
-  let tidying = false;
+  let pausedUntil = 0;
+  /** The cleanup in progress. A new one takes over from it. */
+  let cleanup: object | null = null;
+  /** Reactions being sent for the first time, so not on request of a member's device. */
+  const firstSends = new WeakSet<object>();
 
   const warn = (err: unknown, message: string, extra: object = {}): void =>
     deps.logger.warn({ ...extra, err: err instanceof Error ? err.message : String(err) }, message);
@@ -339,7 +344,7 @@ export function createReactor(deps: ReactorDeps) {
     mine.busy = true;
     try {
       // Checked again per message: the connection can drop or be replaced mid-pass.
-      while (!stopped && link === mine && mine.sock.ws.isOpen) {
+      while (!stopped && link === mine && mine.sock.ws.isOpen && now() >= pausedUntil) {
         const due = store.next(now(), mine.groupJids);
         if (!due) return;
         await (due === 'tidied' ? yieldToOthers() : send(mine, due));
@@ -352,10 +357,10 @@ export function createReactor(deps: ReactorDeps) {
   }
 
   async function send(on: Link, { messageId, key, stage, attempts }: DueReaction): Promise<void> {
+    const reactionMessage = { key, text: emojis[stage]!, senderTimestampMs: now() };
+    firstSends.add(reactionMessage);
     try {
-      await relayAndConfirm(on.sock, key.remoteJid!, {
-        reactionMessage: { key, text: emojis[stage]!, senderTimestampMs: now() },
-      });
+      await relayAndConfirm(on.sock, key.remoteJid!, { reactionMessage }).finally(() => firstSends.delete(reactionMessage));
     } catch (err) {
       warn(err, 'reaction failed, will retry', { messageId, stage, attempts: attempts + 1 });
       // Taken over by a newer connection, or a later reaction is due by now.
@@ -385,18 +390,15 @@ export function createReactor(deps: ReactorDeps) {
     });
   }
 
-  async function tidy(): Promise<void> {
-    if (tidying) return;
-    tidying = true;
+  async function tidy(retryNow = false): Promise<void> {
+    const mine = (cleanup = {});
     tidiedAt = now();
     try {
-      for (let after: number | null = 0; after !== null && !stopped; await yieldToOthers()) {
-        after = store.tidy(now(), after);
+      for (let after: number | null = 0; after !== null && !stopped && cleanup === mine; await yieldToOthers()) {
+        after = store.tidy(now(), after, retryNow);
       }
     } catch (err) {
       warn(err, 'reaction queue cleanup failed');
-    } finally {
-      tidying = false;
     }
     kick(); // it may have found finished uploads
   }
@@ -424,11 +426,18 @@ export function createReactor(deps: ReactorDeps) {
      * the whitelist gets none, even for media captured before.
      */
     connect(sock: ReactionSock, groupJids: Iterable<string>): void {
-      const groups = new Set(groupJids);
-      link = { sock, groupJids: groups, busy: false };
-      attempt(() => store.resetBackoff(now(), groups), 'reaction backoff reset failed');
-      void tidy();
+      link = { sock, groupJids: new Set(groupJids), busy: false };
+      // A new connection is a fresh chance: failures on the old one say nothing about it.
+      void tidy(true);
       kick();
+    },
+    /**
+     * The login data could not be read or saved, which ends the connection. Sending
+     * needs it too, so a reaction may be the cause: do not let it end one after another.
+     */
+    pause(): void {
+      pausedUntil = now() + RETRY_MAX_MS;
+      deps.logger.warn({ pauseMs: RETRY_MAX_MS }, 'pausing reactions: the login data could not be read or saved');
     },
     /** The whitelist of the connection in use changed, as after a group rename. */
     setGroups(sock: ReactionSock, groupJids: Iterable<string>): void {
@@ -439,13 +448,14 @@ export function createReactor(deps: ReactorDeps) {
     /**
      * The last change before Baileys encrypts a message. A member's device can
      * ask for a `captured` reaction again long after `stored` replaced it, and
-     * would then show the old one, so it gets `stored` instead. Not in a group
-     * off the whitelist, where `stored` may never have been shown. Not cancelled:
-     * that would also cancel the other messages the device asked for.
+     * would then show the old one, so it gets `stored` instead. Not on the first
+     * send: what was sent must match what is recorded, and `stored` follows. Not
+     * in a group off the whitelist, where `stored` may never have been shown. Not
+     * cancelled: that would also cancel the other messages the device asked for.
      */
     updateOutgoing(message: proto.IMessage): proto.IMessage {
       const { reactionMessage } = message;
-      if (!reactionMessage || reactionMessage.text !== emojis.captured) return message;
+      if (!reactionMessage || reactionMessage.text !== emojis.captured || firstSends.has(reactionMessage)) return message;
       const { remoteJid, id } = reactionMessage.key ?? {};
       if (!remoteJid || !link?.sock.ws.isOpen || !link.groupJids.has(remoteJid)) return message;
       let outdated = false;

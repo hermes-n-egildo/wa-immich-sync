@@ -274,6 +274,7 @@ async function main(): Promise<void> {
     // the next keepalive.
     onFrame: noteWaActivity,
     updateOutgoing: reactor?.updateOutgoing,
+    onLoginFailure: reactor?.pause,
     onMessage: async (sock, m) => {
       noteWaActivity();
       await whitelistGate.wait();
