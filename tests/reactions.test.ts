@@ -392,6 +392,49 @@ describe('progress reactions', () => {
     expect(s.reactor.updateOutgoing(message)).toBe(message);
   });
 
+  it('keeps trying a refused captured reaction after the upload when stored is not shown', async () => {
+    const s = setup({ emojis: { captured: '⏳' } });
+    const wa = fakeSock();
+    wa.relayMessage.mockRejectedValue(new Error('Server rejected the message'));
+    s.reactor.connect(wa.sock, [G]);
+    s.capture('BEFORE');
+    await settle();
+    s.sync('BEFORE');
+    // The other one is refused only after its upload has finished.
+    let fail!: (err: Error) => void;
+    wa.relayMessage.mockReturnValueOnce(new Promise((_, reject) => (fail = reject)));
+    s.capture('DURING');
+    await settle();
+    s.sync('DURING');
+    fail(new Error('Server rejected the message'));
+    await settle();
+    expect(wa.sent()).toEqual(['BEFORE⏳', 'DURING⏳']); // not again at once
+
+    wa.relayMessage.mockResolvedValue('id');
+    s.clock.at += 60_000;
+    await settle();
+    expect(wa.sent().slice(2).sort()).toEqual(['BEFORE⏳', 'DURING⏳']);
+    expect(s.owed()).toEqual([]);
+  });
+
+  it('counts the seven days of captured from the capture, not the upload', async () => {
+    const s = setup({ emojis: { captured: '⏳' } });
+    s.reactor.connect(fakeSock().sock, []);
+    s.capture('A1');
+    s.capture('A2', 'other@g.us'); // not uploaded, and left alone by next() below
+    s.clock.at += 7 * DAY + 1000;
+    vi.spyOn(Date, 'now').mockReturnValue(s.clock.at); // the outbox records when the upload finished
+    s.sync('A1');
+    vi.mocked(Date.now).mockRestore();
+    const tidy = vi.spyOn(s.store, 'tidy').mockImplementation(() => {});
+    s.reactor.stop();
+    expect(s.store.next(s.clock.at, [G])).toBeNull();
+    tidy.mockRestore();
+    expect(s.owed()).toEqual(['A2']);
+    s.store.tidy(s.clock.at);
+    expect(s.owed()).toEqual([]);
+  });
+
   it('gives up on captured after seven days, but still shows stored later', async () => {
     const s = setup();
     const wa = fakeSock();
@@ -449,6 +492,7 @@ describe('progress reactions', () => {
     for (let i = 0; i < 100; i++) before.capture(`A${i}`);
     if (stage === 'stored') for (let i = 0; i < 100; i++) before.sync(`A${i}`);
     before.reactor.stop();
+    if (stage === 'stored') before.clock.at += 8 * DAY; // until then captured is still owed
 
     // Reopened with another setting. Not through connect, which cleans up first.
     const store = new ReactionStore(before.db, emojis);
@@ -500,14 +544,13 @@ describe('progress reactions', () => {
     expect(wa.sent()).toEqual(['A1⏳', 'A1✅']);
   });
 
-  it.each(['stored', 'dropped'])('never shows captured for a message already %s', async (how) => {
+  it('never shows captured for a message the drain gave up on', async () => {
     const s = setup({ emojis: { captured: '⏳' } });
     const wa = fakeSock();
     s.reactor.connect(wa.sock, [G]);
     // After connect, so that only the choice of the next reaction can catch it.
     s.capture();
-    if (how === 'stored') s.sync();
-    else s.outbox.remove(`${G}:A1`);
+    s.outbox.remove(`${G}:A1`);
     await settle();
     expect(wa.sent()).toEqual([]);
     expect(s.owed()).toEqual([]);
