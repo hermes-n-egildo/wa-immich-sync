@@ -1,10 +1,17 @@
-import { getBinaryNodeChild, jidNormalizedUser, type BinaryNode, type WASocket } from '@whiskeysockets/baileys';
+import {
+  areJidsSameUser,
+  getBinaryNodeChild,
+  getBinaryNodeChildren,
+  jidNormalizedUser,
+  type BinaryNode,
+  type WASocket,
+} from '@whiskeysockets/baileys';
 import type { GroupConfig } from '../types.ts';
 import { backoffDelayMs } from '../util/backoff.ts';
 import { resolveWhitelist, type GroupInfo } from './groupResolver.ts';
 
 export interface WhitelistWatchOptions {
-  sock: Pick<WASocket, 'groupFetchAllParticipating'> & {
+  sock: Pick<WASocket, 'groupFetchAllParticipating' | 'user'> & {
     ws: Pick<WASocket['ws'], 'isOpen' | 'on'>;
   };
   /** Raw whitelist entries: group names or jids. */
@@ -13,7 +20,7 @@ export interface WhitelistWatchOptions {
   /** The groups were looked up on this connection. */
   onResolved: (resolved: GroupConfig[], groups: GroupInfo[]) => void;
   /**
-   * A group was renamed since the connection opened. Lists the groups from
+   * A group was renamed, or left, since the connection opened. Lists the groups from
    * onResolved that match now. If that happened during the lookup, it is called
    * right after onResolved, before any other work gets a turn. One that only
    * starts to match is left for the next connection.
@@ -40,7 +47,9 @@ export async function watchWhitelist(opts: WhitelistWatchOptions): Promise<void>
   // The notification itself, not Baileys' groups.update event: that can be held
   // back and then merged with the list from a lookup, which loses the new name.
   sock.ws.on('CB:notification', (node: BinaryNode) => {
-    const subject = getBinaryNodeChild(node, 'subject')?.attrs.subject;
+    // It can be renamed while this account is out of it, and nobody tells us: when we
+    // are added back, its name is unknown. A group whitelisted by its jid still matches.
+    const subject = removesUs(node) ? '' : getBinaryNodeChild(node, 'subject')?.attrs.subject;
     if (node.attrs.type !== 'w:gp2' || !node.attrs.from || subject === undefined) return;
     const id = jidNormalizedUser(node.attrs.from);
     const since = Number(node.attrs.t ?? Date.now() / 1000);
@@ -48,6 +57,15 @@ export async function watchWhitelist(opts: WhitelistWatchOptions): Promise<void>
     if (since >= (names.get(id)?.since ?? 0)) names.set(id, { subject, since });
     if (found) reportNames(found);
   });
+
+  /** This account left the group or was removed from it. */
+  function removesUs(node: BinaryNode): boolean {
+    const us = [sock.user?.id, sock.user?.lid].filter((jid) => jid !== undefined);
+    return ['remove', 'leave']
+      .flatMap((tag) => getBinaryNodeChildren(getBinaryNodeChild(node, tag), 'participant'))
+      .flatMap(({ attrs }) => [attrs.jid, attrs.phone_number, attrs.lid])
+      .some((jid) => jid !== undefined && us.some((own) => areJidsSameUser(jid, own)));
+  }
 
   function reportNames(groups: GroupInfo[]): void {
     const current = groups.map(({ id, subject }) => ({ id, subject: names.get(id)?.subject ?? subject }));

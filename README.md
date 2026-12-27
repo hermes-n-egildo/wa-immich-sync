@@ -196,7 +196,9 @@ that are whitelisted at that moment. Once the daemon learns that a group was
 renamed and no longer matches, it starts no new ones there, but one it is already
 sending can still arrive, and a member's device can still ask for an earlier one
 again. Media from that group is still copied until the next reconnect. If it is
-renamed back before then, its reactions resume at once. A group that did not match
+renamed back before then, its reactions resume at once. If the linked account is
+removed from a group whitelisted by name, or leaves it, and is added again, reactions
+wait for the next reconnect too, because the name can have changed meanwhile. A group that did not match
 when the connection opened is picked up at the next reconnect. Files that come from
 a chat export get no reactions.
 
