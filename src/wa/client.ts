@@ -20,6 +20,8 @@ import { openLogin } from './login.ts';
  */
 const STALL_TIMEOUT_MS = 10 * 60_000;
 const STALL_CHECK_MS = 60_000;
+/** How long no offline message must have arrived before the catch-up counts as done. */
+const CATCH_UP_QUIET_MS = 5_000;
 
 /**
  * Reconnect backoff. A flat retry interval turns a sustained WhatsApp-side
@@ -70,6 +72,13 @@ export interface WaClientOptions {
    * silence, so a genuinely dead link lets this go stale too.
    */
   onFrame?: () => void;
+  /**
+   * Called once per connection, when Baileys has worked through what WhatsApp kept
+   * while the daemon was offline. It does that strictly one item at a time, and one
+   * of them can be a member's request to resend something, which waits for any send
+   * to that group. So sending to a group before this can hold up photos.
+   */
+  onCaughtUp?: (sock: WASocket) => void;
   /** The login data could not be read or saved during a connection, which ends it. */
   onLoginFailure?: () => void;
   /**
@@ -146,8 +155,23 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
     }
   });
 
+  // WhatsApp says when it has sent everything, but Baileys can still be working
+  // through it then, and does not say when it is done. Each message it finishes
+  // arrives here as 'append', so wait until none has for a while.
+  let quietTimer: NodeJS.Timeout | undefined;
+  const waitForQuiet = (): void => {
+    clearTimeout(quietTimer);
+    quietTimer = setTimeout(() => {
+      quietTimer = undefined;
+      opts.onCaughtUp?.(sock);
+    }, CATCH_UP_QUIET_MS);
+    quietTimer.unref();
+  };
+
   sock.ev.on('connection.update', (update) => {
-    const { connection, qr, lastDisconnect } = update;
+    const { connection, qr, lastDisconnect, receivedPendingNotifications } = update;
+
+    if (receivedPendingNotifications) waitForQuiet();
 
     if (qr) {
       opts.logger.info('Scan this QR in WhatsApp → Linked Devices → Link a device');
@@ -172,6 +196,8 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
 
     if (connection === 'close') {
       watchdog.stop();
+      clearTimeout(quietTimer);
+      quietTimer = undefined;
       // While catching up after being offline, Baileys holds messages back that
       // it has already confirmed to WhatsApp, and drops them after this event.
       // They would not be sent again.
@@ -199,6 +225,7 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
     // timing-out initial history sync never delivers. Process both so a missed
     // window self-heals; dedup (by key, pre-download) skips already-synced ones.
     if (type !== 'notify' && type !== 'append') return;
+    if (type === 'append' && quietTimer) waitForQuiet();
     for (const m of messages) {
       try {
         await opts.onMessage(sock, m);

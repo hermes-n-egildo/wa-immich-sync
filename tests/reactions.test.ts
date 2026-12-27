@@ -55,6 +55,12 @@ function setup(
     ...deps,
   });
   stops.push(reactor.stop);
+  const { connect } = reactor;
+  /** Most tests are not about catching up, so there it has already happened. */
+  reactor.connect = (sock, jids) => {
+    reactor.caughtUp(sock);
+    connect(sock, jids);
+  };
   const capture = (id = 'A1', jid = G) => {
     outbox.enqueue({
       messageId: `${jid}:${id}`,
@@ -77,7 +83,7 @@ function setup(
     (db.prepare('SELECT message_id FROM reaction_queue').all() as { message_id: string }[]).map(
       (r) => r.message_id.split(':')[1],
     );
-  return { db, dedup, outbox, store, logger, clock, reactor, capture, sync, owed };
+  return { db, dedup, outbox, store, logger, clock, reactor, connect, capture, sync, owed };
 }
 
 /** Let the worker run until it has nothing left to do. */
@@ -417,6 +423,49 @@ describe('progress reactions', () => {
     s.clock.at += 60_000;
     await settle();
     expect(wa.sent()).toEqual(['A1⏳']);
+  });
+
+  it('sends nothing until the connection has caught up', async () => {
+    const s = setup();
+    const [old, wa] = [fakeSock(), fakeSock()];
+    s.capture();
+    s.connect(wa.sock, [G]);
+    s.reactor.caughtUp(old.sock);
+    await settle();
+    expect(wa.sent()).toEqual([]);
+    s.reactor.caughtUp(wa.sock);
+    await settle();
+    expect(wa.sent()).toEqual(['A1⏳']);
+  });
+
+  it('does not forget a new failure while it makes the old ones due again', async () => {
+    const s = setup();
+    for (let i = 0; i < 1_200; i++) s.capture(`A${i}`);
+    s.db.prepare('UPDATE reaction_queue SET attempts = 3, next_try_at = ? WHERE rowid <= 1100').run(s.clock.at + DAY / 24);
+    const wa = fakeSock();
+    wa.relayMessage.mockRejectedValue(new Error('refused'));
+    s.reactor.connect(wa.sock, [G]);
+    await expect.poll(() => wa.sent().length).toBeGreaterThanOrEqual(1_200);
+    await settle();
+    expect(new Set(wa.sent()).size).toBe(1_200);
+    expect(wa.sent()).toHaveLength(1_200);
+  });
+
+  it('waits before trying again when it cannot record a failure', async () => {
+    const s = setup();
+    const wa = fakeSock();
+    wa.relayMessage.mockRejectedValue(new Error('refused'));
+    const defer = vi.spyOn(s.store, 'defer').mockImplementation(() => {
+      throw new Error('database is locked');
+    });
+    s.reactor.connect(wa.sock, [G]);
+    s.capture();
+    await settle();
+    expect(wa.sent()).toHaveLength(1);
+    defer.mockRestore();
+    s.clock.at += 30_000;
+    await settle();
+    expect(wa.sent()).toHaveLength(2);
   });
 
   it('makes failed reactions due again in steps on a new connection', async () => {

@@ -80,6 +80,7 @@ it('reacts only on a connection that has confirmed the whitelist itself', async 
   const opts = await boot();
   const first = fakeSock();
   await opts.onReady(first);
+  opts.onCaughtUp?.(first);
   await opts.onMessage(first, photo('A1'));
   await settle();
   expect(first.relayMessage).toHaveBeenCalledTimes(1);
@@ -95,12 +96,14 @@ it('reacts only on a connection that has confirmed the whitelist itself', async 
   const second = fakeSock();
   second.groupFetchAllParticipating.mockRejectedValue(new Error('timed out'));
   await opts.onReady(second);
+  opts.onCaughtUp?.(second);
   await settle();
   expect(second.relayMessage).not.toHaveBeenCalled();
 
   second.ws.isOpen = false;
   const third = fakeSock();
   await opts.onReady(third);
+  opts.onCaughtUp?.(third);
   await settle();
   expect(third.relayMessage).toHaveBeenCalledTimes(1);
 });
@@ -113,6 +116,7 @@ it('captures but does not react when a rename overtakes the lookup', async () =>
     return { [G]: { id: G, subject: 'Family' } };
   });
   await opts.onReady(sock);
+  opts.onCaughtUp?.(sock);
   await opts.onMessage(sock, photo('A1'));
   await settle();
   expect(sock.relayMessage).not.toHaveBeenCalled();
@@ -125,6 +129,7 @@ it('stops reacting, but not capturing, after the login data failed', async () =>
   const opts = await boot();
   const sock = fakeSock();
   await opts.onReady(sock);
+  opts.onCaughtUp?.(sock);
   opts.onLoginFailure!();
   await opts.onMessage(sock, photo('A1'));
   await settle();
@@ -134,6 +139,18 @@ it('stops reacting, but not capturing, after the login data failed', async () =>
   db.close();
 });
 
+it('captures but does not react before the connection has caught up', async () => {
+  const opts = await boot();
+  const sock = fakeSock();
+  await opts.onReady(sock);
+  await opts.onMessage(sock, photo('A1'));
+  await settle();
+  expect(sock.relayMessage).not.toHaveBeenCalled();
+  opts.onCaughtUp!(sock);
+  await settle();
+  expect(sock.relayMessage).toHaveBeenCalledTimes(1);
+});
+
 it('still captures when reactions cannot start', async () => {
   const blocked = new Database(join(dir, 'synced.db'));
   blocked.exec('CREATE TABLE reaction_queue_due (x)'); // the name its index needs
@@ -141,6 +158,7 @@ it('still captures when reactions cannot start', async () => {
   const opts = await boot();
   const sock = fakeSock();
   await opts.onReady(sock);
+  opts.onCaughtUp?.(sock);
   await opts.onMessage(sock, photo('A1'));
   await settle();
   expect(sock.relayMessage).not.toHaveBeenCalled();
@@ -164,6 +182,7 @@ it('captures and backfills once a late whitelist lookup succeeds, with reactions
   }) as never);
   sock.groupFetchAllParticipating.mockRejectedValueOnce(new Error('timed out'));
   await opts.onReady(sock);
+  opts.onCaughtUp?.(sock);
   vi.mocked(setTimeout).mockRestore();
   expect(mocks.startBackfill).not.toHaveBeenCalled();
 
@@ -181,6 +200,7 @@ it('updates resent reactions, and starts backfill once per connection', async ()
   const opts = await boot();
   const sock = fakeSock();
   await opts.onReady(sock);
+  opts.onCaughtUp?.(sock);
   expect(mocks.startBackfill).toHaveBeenCalledTimes(1);
   const reaction = (text: string) => ({ reactionMessage: { key: { remoteJid: G, id: 'A1' }, text } });
   expect(opts.updateOutgoing!(reaction('⏳'))).toEqual(reaction('⏳'));

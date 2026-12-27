@@ -90,6 +90,15 @@ it('ignores a rename that is older than the name it already knows', async () => 
   s.rename(FAMILY.id, 'Family', 1_999); // caught up late
   expect(s.onRenamed).toHaveBeenLastCalledWith([]);
 
+  // Same second: the answer may still have the old name.
+  const tie = setup();
+  tie.fetch.mockImplementationOnce(async () => {
+    tie.rename(FAMILY.id, 'Strangers', 1_500);
+    return { [FAMILY.id]: { ...FAMILY, subjectTime: 1_500 } };
+  });
+  await tie.watch();
+  expect(tie.onRenamed).toHaveBeenLastCalledWith([]);
+
   // The answer to the lookup knows better than an old rename that came first.
   const later = setup();
   later.fetch.mockImplementationOnce(async () => {

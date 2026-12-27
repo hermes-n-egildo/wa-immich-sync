@@ -293,7 +293,7 @@ const yieldToOthers = () => new Promise((resolve) => setImmediate(resolve));
 interface Link {
   readonly sock: ReactionSock;
   groupJids: ReadonlySet<string>;
-  /** A worker is using this connection. */
+  /** A worker is using this connection, or it is being prepared for one. */
   busy: boolean;
 }
 
@@ -322,6 +322,8 @@ export function createReactor(deps: ReactorDeps) {
   let stopped = false;
   let tidiedAt = 0;
   let pausedUntil = 0;
+  /** The last connection that finished receiving what it had missed. */
+  let caughtUp: ReactionSock | null = null;
   /** The cleanup in progress. A new one takes over from it. */
   let cleanup: object | null = null;
   /** Reactions being sent for the first time, so not on request of a member's device. */
@@ -340,7 +342,7 @@ export function createReactor(deps: ReactorDeps) {
 
   async function run(): Promise<void> {
     const mine = link;
-    if (!mine || mine.busy) return;
+    if (!mine || mine.busy || caughtUp !== mine.sock) return;
     mine.busy = true;
     try {
       // Checked again per message: the connection can drop or be replaced mid-pass.
@@ -350,6 +352,8 @@ export function createReactor(deps: ReactorDeps) {
         await (due === 'tidied' ? yieldToOthers() : send(mine, due));
       }
     } catch (err) {
+      // Its result may not be on record, and then the same reaction is next again.
+      pausedUntil = Math.max(pausedUntil, now() + RETRY_BASE_MS);
       warn(err, 'reaction pass failed');
     } finally {
       mine.busy = false;
@@ -400,7 +404,6 @@ export function createReactor(deps: ReactorDeps) {
     } catch (err) {
       warn(err, 'reaction queue cleanup failed');
     }
-    kick(); // it may have found finished uploads
   }
 
   const timer = setInterval(() => {
@@ -426,9 +429,23 @@ export function createReactor(deps: ReactorDeps) {
      * the whitelist gets none, even for media captured before.
      */
     connect(sock: ReactionSock, groupJids: Iterable<string>): void {
-      link = { sock, groupJids: new Set(groupJids), busy: false };
-      // A new connection is a fresh chance: failures on the old one say nothing about it.
-      void tidy(true);
+      const mine: Link = { sock, groupJids: new Set(groupJids), busy: true };
+      link = mine;
+      // A new connection is a fresh chance: failures on the old one say nothing about
+      // it. Send nothing until that is done, or it would undo new failures as well.
+      // It may also find finished uploads.
+      void tidy(true).then(() => {
+        mine.busy = false;
+        kick();
+      });
+    },
+    /**
+     * This connection has received what it had missed. Nothing is sent before that,
+     * because it could hold up photos: see `onCaughtUp` in the WhatsApp client. Can
+     * come before or after `connect`.
+     */
+    caughtUp(sock: ReactionSock): void {
+      caughtUp = sock;
       kick();
     },
     /**

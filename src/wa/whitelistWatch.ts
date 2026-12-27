@@ -36,17 +36,16 @@ export async function watchWhitelist(opts: WhitelistWatchOptions): Promise<void>
   let matched = new Set<string>();
   /** The latest known name of each group, and when it got it (seconds, WhatsApp's clock). */
   const names = new Map<string, { subject: string; since: number }>();
-  // While catching up after being offline, old renames can arrive after newer ones.
-  const learn = (id: string, subject: string, since: number): void => {
-    if (since >= (names.get(id)?.since ?? 0)) names.set(id, { subject, since });
-  };
 
   // The notification itself, not Baileys' groups.update event: that can be held
   // back and then merged with the list from a lookup, which loses the new name.
   sock.ws.on('CB:notification', (node: BinaryNode) => {
     const subject = getBinaryNodeChild(node, 'subject')?.attrs.subject;
     if (node.attrs.type !== 'w:gp2' || !node.attrs.from || subject === undefined) return;
-    learn(jidNormalizedUser(node.attrs.from), subject, Number(node.attrs.t ?? Date.now() / 1000));
+    const id = jidNormalizedUser(node.attrs.from);
+    const since = Number(node.attrs.t ?? Date.now() / 1000);
+    // While catching up after being offline, old renames can arrive after newer ones.
+    if (since >= (names.get(id)?.since ?? 0)) names.set(id, { subject, since });
     if (found) reportNames(found);
   });
 
@@ -64,8 +63,12 @@ export async function watchWhitelist(opts: WhitelistWatchOptions): Promise<void>
       found = groups;
       matched = new Set(resolved.map((g) => g.jid));
       opts.onResolved(resolved, groups);
-      // The answer can be older than a rename that arrived before it.
-      for (const { id, subject, subjectTime } of answer) learn(id, subject, subjectTime || 0);
+      // The answer can be older than a rename that arrived before it. Times are in
+      // whole seconds, so if they are equal, believe the rename.
+      for (const { id, subject, subjectTime } of answer) {
+        const since = subjectTime || 0;
+        if (since > (names.get(id)?.since ?? -1)) names.set(id, { subject, since });
+      }
       if (groups.some(({ id, subject }) => names.get(id)?.subject !== subject)) reportNames(groups);
     } catch (err) {
       const retryInMs = backoffDelayMs(attempt, {
