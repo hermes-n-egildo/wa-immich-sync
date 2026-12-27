@@ -29,7 +29,7 @@ vi.mock('@whiskeysockets/baileys', () => ({
 }));
 // Covered by its own test.
 vi.mock('../src/wa/login.ts', () => ({
-  openLogin: vi.fn(async () => ({ state: {}, saveCreds: vi.fn(), close: vi.fn() })),
+  openLogin: vi.fn(async () => ({ state: {}, saveCreds: vi.fn() })),
 }));
 
 

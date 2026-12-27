@@ -267,8 +267,9 @@ members unable to read its messages. Any copy grants access to the account: stor
 
 If the login data cannot be read or saved, the daemon does not connect, and WhatsApp keeps new
 messages for it. It then does not start; if it is already running, it disconnects and keeps trying
-and uploading what it has, and the health check reports the lost link. If `auth.db` is damaged, stop
-the daemon, delete `auth.db`, `auth.db-wal` and `auth.db-shm`, and pair again.
+and uploading what it has, and the health check reports the lost link. If `auth.db` is damaged or empty,
+stop the daemon, delete `auth.db`, `auth.db-wal` and `auth.db-shm`, and pair again. A single damaged
+key does not stop it: the key is ignored, with an error in the log, and WhatsApp is asked for a new one.
 
 Files the daemon creates are readable only by the user it runs as, and at startup it removes other
 users' access to `WA_AUTH_DIR`, `OUTBOX_DIR` and the dedup database. It cannot do that for files that
