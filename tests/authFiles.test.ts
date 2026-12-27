@@ -8,8 +8,6 @@ import {
   renameSync,
   rmdirSync,
   statSync,
-  symlinkSync,
-  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -232,6 +230,19 @@ it.each<{ when: string; files: Record<string, string> }>([
   expect(readFileSync(join(dir, 'creds.json'), 'utf8')).toBe(paired);
 });
 
+it('finishes a save of paired credentials that was interrupted at the end', async () => {
+  const warnings = vi.spyOn(logger, 'warn');
+  const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
+  const [older, newer] = [pairedCreds({ nextPreKeyId: 1 }), pairedCreds({ nextPreKeyId: 31 })];
+  writeFileSync(join(dir, 'creds.json'), older);
+  writeFileSync(join(dir, 'creds.json.bak'), validCreds());
+  writeFileSync(join(dir, 'creds.json.tmp'), newer);
+  await start(dir);
+  expect(vi.mocked(makeWASocket).mock.lastCall![0].auth.creds.nextPreKeyId).toBe(31);
+  expect(readFileSync(join(dir, 'creds.json.bak'), 'utf8')).toBe(older);
+  expect(warnings).not.toHaveBeenCalled();
+});
+
 it.each([
   { what: 'half a file', content: '{"a' },
   { what: 'credentials that are not paired', content: validCreds() },
@@ -315,8 +326,13 @@ it('keeps new login files private in a directory it cannot make private', async 
       saveCreds();
       await expect.poll(() => names.map((name) => mode(join(dir, name)))).toEqual(names.map(() => 0o600));
     }
-    await keys.set({ session: { '1.0': Buffer.of(1) } });
-    await expect.poll(() => mode(join(dir, 'session-1.0.json'))).toBe(0o600);
+    // The same key twice at once, and names Baileys changes. No permissions are set
+    // after saving, so these are the ones the files were created with.
+    const data = { session: { '1.0': Buffer.of(1) }, 'sender-key': { 'g@g.us::1::2': Buffer.of(1) }, 'app-state-sync-key': { 'a/b': {} } };
+    await Promise.all([keys.set(data as never), keys.set(data as never)]);
+    const saved = readdirSync(dir).filter((name) => name !== UPGRADE_MARKER);
+    expect(saved).toHaveLength(8);
+    expect(saved.filter((name) => mode(join(dir, name)) !== 0o600)).toEqual([]);
     expect(mode(dir)).toBe(0o755);
   } finally {
     vi.mocked(chmodSync).mockImplementation(actual.chmodSync);
@@ -385,9 +401,9 @@ it.each<{ step: string; block: (dir: string) => () => void }>([
   {
     step: 'finishing the conversion',
     block: (dir) => {
-      const marker = join(dir, UPGRADE_MARKER);
-      symlinkSync(join(dir, 'missing', 'x'), marker); // cannot be written
-      return () => unlinkSync(marker);
+      const marker = join(dir, `${UPGRADE_MARKER}.tmp`);
+      mkdirSync(marker); // cannot be written like a file
+      return () => rmdirSync(marker);
     },
   },
 ])('does not connect when $step fails', async ({ block }) => {

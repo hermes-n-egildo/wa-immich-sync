@@ -1,4 +1,5 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { open, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -26,6 +27,11 @@ const logger = pino({ level: 'silent' });
 const keyNumber = (senderKeyId: number): string => {
   const key = JSON.parse(fixture.lid.content, BufferJSON.reviver) as Uint8Array;
   const [state] = JSON.parse(Buffer.from(key).toString());
+  return JSON.stringify(Buffer.from(JSON.stringify([{ ...state, senderKeyId }])), BufferJSON.replacer);
+};
+/** One we could have made ourselves, which has the private part too. */
+const ownKeyNumber = (senderKeyId: number): string => {
+  const [state] = JSON.parse(Buffer.from(JSON.parse(fixture.own.content, BufferJSON.reviver) as Uint8Array).toString());
   return JSON.stringify(Buffer.from(JSON.stringify([{ ...state, senderKeyId }])), BufferJSON.replacer);
 };
 /** Valid JSON around a record of which the end is missing. */
@@ -186,6 +192,23 @@ describe('received group keys', () => {
     expect(await state.keys.get('session', ['2.0'])).toEqual({ '2.0': Buffer.of(1) });
   });
 
+  it.each<{ left: string; files: Record<string, string>; used: number | undefined; damaged: string[] }>([
+    { left: 'only a complete new file', files: { '.tmp': keyNumber(3) }, used: 3, damaged: [] },
+    { left: 'a complete new file and damaged ones', files: { '': '{"a', '.bak': 'null', '.tmp': keyNumber(3) }, used: 3, damaged: ['', '.bak'] },
+    { left: 'half a new file', files: { '.tmp': keyNumber(3).slice(0, 40) }, used: undefined, damaged: ['.tmp'] },
+    { left: 'a new file and the old one', files: { '': keyNumber(1), '.tmp': keyNumber(3) }, used: 1, damaged: ['.tmp'] },
+    { left: 'a new file and the backup', files: { '.bak': keyNumber(2), '.tmp': keyNumber(3) }, used: 2, damaged: ['.tmp'] },
+    { left: 'our own key only as a new file and the backup', files: { '.bak': ownKeyNumber(2), '.tmp': ownKeyNumber(3) }, used: 3, damaged: ['.bak'] },
+    { left: 'our own key only as the backup', files: { '.bak': ownKeyNumber(2) }, used: undefined, damaged: ['.bak'] },
+    { left: 'our own key and its backup', files: { '': ownKeyNumber(1), '.bak': ownKeyNumber(2) }, used: 1, damaged: [] },
+  ])('uses the right group key when a save left $left', async ({ files, used, damaged }) => {
+    const dir = authDir({ [UPGRADE_MARKER]: '', ...Object.fromEntries(Object.entries(files).map(([ext, key]) => [LID_COPY + ext, key])) });
+    expect((await prepareAuthDir(dir)).damaged.sort()).toEqual(damaged.map((ext) => LID_COPY + ext));
+    const id = `${GROUP}::900000000002_1::3`;
+    const { [id]: key } = await (await useMultiFileAuthState(dir)).state.keys.get('sender-key', [id]);
+    expect(key && numberOf(key)).toBe(used);
+  });
+
   it('keeps every kind of data Baileys saves', async () => {
     const dir = authDir({ [UPGRADE_MARKER]: '' });
     const { state } = await useMultiFileAuthState(dir);
@@ -319,6 +342,36 @@ describe('prepareAuthDir', () => {
     await expect(prepareAuthDir(dir)).rejects.toMatchObject({ code: 'EISDIR' });
     // No marker either, so the next start tries again.
     expect(readdirSync(dir).sort()).toEqual(['app-state.json', 'session.json']);
+  });
+
+  it('sets aside what an interrupted save of the credentials left', async () => {
+    const dir = authDir({ 'creds.json': '{}', 'creds.json.tmp': '{"half' });
+    expect((await prepareAuthDir(dir)).damaged).toEqual(['creds.json.tmp']);
+    expect(readdirSync(dir).sort()).toEqual([UPGRADE_MARKER, 'creds.json', 'creds.json.tmp.damaged'].sort());
+  });
+
+  it('makes the copied keys durable before recording that the upgrade is complete', async () => {
+    const dir = authDir({ [fixture.lid.fileName]: fixture.lid.content });
+    const handle = await open(dir);
+    const proto = Object.getPrototypeOf(handle) as FileHandle;
+    await handle.close();
+    const seen: string[][] = [];
+    const sync = vi.spyOn(proto, 'sync').mockImplementation(async function (this: FileHandle) {
+      if ((await this.stat()).isDirectory()) seen.push(readdirSync(dir).sort());
+    });
+    cleanups.push(() => sync.mockRestore());
+    await prepareAuthDir(dir);
+    expect(seen).toEqual([[fixture.lid.fileName, LID_COPY].sort()]);
+  });
+
+  // Root ignores directory permissions.
+  it.skipIf(process.getuid?.() === 0)('fails when nothing can be saved, also after the upgrade', async () => {
+    const dir = authDir();
+    await prepareAuthDir(dir);
+    chmodSync(dir, 0o555);
+    await expect(prepareAuthDir(dir)).rejects.toMatchObject({ code: 'EACCES' });
+    chmodSync(dir, 0o755);
+    expect(await prepareAuthDir(dir)).toEqual({ upgraded: false, damaged: [] });
   });
 
   // Root ignores directory permissions.

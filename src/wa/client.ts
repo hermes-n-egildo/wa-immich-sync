@@ -1,4 +1,5 @@
-import { basename } from 'node:path';
+import { writeFile } from 'node:fs/promises';
+import { basename, join } from 'node:path';
 import makeWASocket, {
   AuthFileCorruptError,
   DisconnectReason,
@@ -103,22 +104,24 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
   // A message whose key was refused was not confirmed, so it is delivered again.
   let closed = false;
   const writes = new Set<Promise<void>>();
-  const track = (write: Promise<void>): Promise<void> => {
-    const done = write
-      .catch(() => {})
-      .finally(() => {
-        // Baileys cannot be told the mode of new files, and a default ACL overrides the umask.
-        if (!isPrivate) makeDirPrivate(opts.authDir);
-        writes.delete(done);
-      });
+  let last: Promise<unknown> = Promise.resolve();
+  const save = (files: string[], write: () => Promise<void>): Promise<void> => {
+    // Baileys cannot be told the mode of new files, but keeps that of a `.tmp` that
+    // is already there. One save at a time, so that no other one uses it up.
+    const saving = isPrivate ? write() : last.then(() => createPrivate(opts.authDir, files)).then(write);
+    const done = saving.catch(() => {}).finally(() => writes.delete(done));
     writes.add(done);
-    return write;
+    last = done;
+    return saving;
   };
   const keys: SignalKeyStore = {
     ...state.keys,
     set: async (data) => {
       if (closed) throw new Error('not saving keys of a closed connection');
-      await track(Promise.resolve(state.keys.set(data)));
+      const files = Object.entries(data).flatMap(([type, values]) =>
+        Object.keys(values).filter((id) => values[id]).map((id) => `${type}-${id}.json`),
+      );
+      await save(files, async () => state.keys.set(data));
     },
     // As above, without quoting the file: Baileys logs these errors itself.
     get: async (type, ids) => {
@@ -154,7 +157,7 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
   // Every save writes the complete credentials, so a later one makes up for a
   // failed one. Unhandled, the rejection would end the process.
   sock.ev.on('creds.update', () => {
-    void track(saveCreds()).catch((err: Error) =>
+    void save(['creds.json'], saveCreds).catch((err: Error) =>
       opts.logger.error(
         { err: err.message, authDir: opts.authDir },
         'could not save the WhatsApp login data; the directory must be writable and have free space',
@@ -298,6 +301,14 @@ async function loadLogin({ authDir, logger }: WaClientOptions): ReturnType<typeo
   }
   if (upgraded) logger.info('login data upgraded for Baileys 7');
   return useMultiFileAuthState(authDir).catch(unreadable);
+}
+
+/** Create the temporary files Baileys will save these through, readable only by us. */
+async function createPrivate(authDir: string, files: string[]): Promise<void> {
+  for (const file of files) {
+    const name = file.replace(/[/\\]/g, '__').replace(/:/g, '-'); // as Baileys does
+    await writeFile(join(authDir, `${name}.tmp`), '', { flag: 'a', mode: 0o600 });
+  }
 }
 
 /**
