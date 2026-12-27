@@ -39,7 +39,7 @@ function isSameOrWithin(ancestor: string, other: string): boolean {
  * contained by, any guarded path. `sweepOrphans` deletes every regular file
  * it doesn't recognise from the staging directory; if that directory turns
  * out to BE (or to sit inside, or to sit around) a guarded path, the next
- * sweep can delete `synced.db` or `creds.json` instead of orphaned staged
+ * sweep can delete `synced.db` or `auth.db` instead of orphaned staged
  * media. Both containment directions matter: `OUTBOX_DIR=./data` puts the
  * dedup db file *inside* the staging dir, while `OUTBOX_DIR=./data/auth`
  * puts the staging dir itself *inside* the WA auth dir — either way the

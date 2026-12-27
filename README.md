@@ -256,31 +256,29 @@ stack, see the commented `networks:` block in `docker-compose.yml`.
 
 ### Upgrading from Baileys 6.x, and going back
 
-Baileys 7 rewrites part of the WhatsApp login data (`WA_AUTH_DIR`) in a form 6.x cannot read. The
-directory itself must be writable, not only the files in it, and must be used for nothing else. The
-first start converts the saved group keys once and leaves a `baileys-7-upgrade-done` file there.
+Baileys 7 cannot use the login data of 6.x reliably, so the new version keeps its own in
+`auth.db`, inside `WA_AUTH_DIR`, and has to be **paired again once**: run `npm run pair`, or start the
+daemon and scan the QR in its log. The dedup database and the outbox are not affected. Until it is
+paired nothing new is received, and messages sent before that may never reach the new device, so
+upgrade at a quiet moment and check for missing photos afterwards.
 
-To go back, stop the daemon, delete the contents of `WA_AUTH_DIR`, start the old version and pair
-again; also remove the old entry under WhatsApp → Linked devices. The dedup database and the outbox
-are not affected.
+The old login files are left as they are. To go back, start the old version again; it uses them. Once
+the new version works, remove the old entry under WhatsApp → Linked devices and delete everything in
+`WA_AUTH_DIR` except `auth.db` and the `auth.db-wal` and `auth.db-shm` files next to it. The old files
+grant access to the linked account for as long as that entry exists.
 
-Do not go back by restoring an older copy of `WA_AUTH_DIR`, unless the new version never connected.
-WhatsApp's encryption keys move on with every message, so with an old copy the daemon may be unable
-to read new media, and group members unable to read its messages. Any such copy still grants access
-to the linked account: store it as a credential and delete it.
+Do not restore an older copy of `auth.db` once the daemon has connected again. WhatsApp's encryption
+keys move on with every message, so with an old copy it may be unable to read new media, and group
+members unable to read its messages. Any copy grants access to the account: store it as a credential.
 
-If a login file is damaged, for example by a power loss, or the daemon may not read it, the next
-start, reconnect or save of that file renames it to `.damaged`. The daemon then uses its backup, or
-WhatsApp exchanges that key again. Credentials (`creds.json`) are restored from their backup, or from a save that was interrupted
-before it was complete. Without a good copy, or when the login data cannot be repaired or saved, the
-daemon does not connect, and WhatsApp keeps new messages for it. It then does not start; if it is
-already running, it keeps trying and uploading what it has, and the health check reports the lost
-link.
+If the login data cannot be read or saved, the daemon does not connect, and WhatsApp keeps new
+messages for it. It then does not start; if it is already running, it keeps trying and uploading what
+it has, and the health check reports the lost link. If `auth.db` is damaged, stop the daemon, delete
+`auth.db`, `auth.db-wal` and `auth.db-shm`, and pair again.
 
 Files the daemon creates are readable only by the user it runs as, and at startup it removes other
 users' access to `WA_AUTH_DIR`, `OUTBOX_DIR` and the dedup database. It cannot do that for files that
 belong to another user, or on a mount without permissions; it then logs a warning and carries on.
-The login files it saves are private even in a `WA_AUTH_DIR` it cannot make private.
 Other files from an earlier version keep their permissions.
 
 ## Scripts

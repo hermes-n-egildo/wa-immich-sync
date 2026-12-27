@@ -70,7 +70,7 @@ async function main(): Promise<void> {
   // The startup sweep below deletes every regular file it doesn't recognise
   // from outboxDir. If OUTBOX_DIR is ever misconfigured to overlap the dedup
   // db file or the WhatsApp auth dir — a one-character `.env` edit, e.g.
-  // OUTBOX_DIR=./data — that sweep deletes synced.db or creds.json instead of
+  // OUTBOX_DIR=./data — that sweep deletes synced.db or auth.db instead of
   // orphaned staged media. Refuse to start rather than risk it. Guarded with
   // the dedup db's own file path, not its parent directory: the shipped
   // defaults (OUTBOX_DIR=./data/outbox, DEDUP_DB=./data/synced.db,
