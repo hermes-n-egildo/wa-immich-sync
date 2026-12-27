@@ -217,6 +217,16 @@ async function main(): Promise<void> {
     await whitelistGate.wait();
   };
 
+  // Messages held back by a connection that was lost are handled after that, and one
+  // can take a while. So this uses the current connection, or waits for the next one.
+  const requests: Pick<WASocket, 'updateMediaMessage' | 'sendMessage'> = {
+    updateMediaMessage: async (m) => {
+      if (!currentSock?.ws.isOpen) await whitelistGate.wait();
+      return currentSock!.updateMediaMessage(m);
+    },
+    sendMessage: (...args) => currentSock!.sendMessage(...args),
+  };
+
   /** Everything that works from a list of the whitelisted groups, once that is known. */
   function watchGroups(sock: WASocket): void {
     // Gap detection. Reports only — Phase 3 adds the catch-up traversal that
@@ -291,7 +301,7 @@ async function main(): Promise<void> {
       // treated as normal media. Exact jid only: a group's subject is chosen by
       // whoever created it, so it must never authorize a download.
       if (config.backfillGroupJid && jid === config.backfillGroupJid) {
-        const handled = await handleBackfillMessage(sock, m, {
+        const handled = await handleBackfillMessage(requests, m, {
           outbox,
           dedup,
           outboxDir,
@@ -303,7 +313,7 @@ async function main(): Promise<void> {
 
       noteAnchor(m);
       try {
-        const outcome = await ingest.ingest(sock, m);
+        const outcome = await ingest.ingest(requests, m);
         if (outcome === 'queued') logger.info({ jid }, 'live queued');
       } catch (err) {
         logger.warn({ err: (err as Error).message }, 'live process threw');
@@ -316,7 +326,7 @@ async function main(): Promise<void> {
           for (const m of messages) {
             noteAnchor(m);
             try {
-              const o = await ingest.ingest(sock, m);
+              const o = await ingest.ingest(requests, m);
               batchTally[o] = (batchTally[o] ?? 0) + 1;
             } catch (err) {
               batchTally.throw = (batchTally.throw ?? 0) + 1;

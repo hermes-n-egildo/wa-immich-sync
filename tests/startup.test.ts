@@ -3,7 +3,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { BaileysEventMap } from '@whiskeysockets/baileys';
+import { downloadMediaMessage, type BaileysEventMap } from '@whiskeysockets/baileys';
 import { openDb } from '../src/sync/db.ts';
 
 /** The whole daemon, as `npm start` runs it; only WhatsApp is faked, and Immich is unreachable. */
@@ -19,16 +19,20 @@ const GROUP = '120363000000000000@g.us';
 
 /** Sockets in the order the daemon opened them, each answering group queries with `groups`. */
 function fakeSockets(groups: (() => Promise<object>)[]) {
-  const sockets: { ev: EventEmitter; deliver: (events: Partial<BaileysEventMap>) => void }[] = [];
+  const sockets: {
+    ev: EventEmitter;
+    deliver: (events: Partial<BaileysEventMap>) => void;
+    updateMediaMessage: ReturnType<typeof vi.fn>;
+  }[] = [];
   const groupFetchAllParticipating = vi.fn(async () => groups.shift()!());
   makeWASocket.mockImplementation(() => {
-    const entry = { deliver: () => {} } as unknown as (typeof sockets)[number];
+    const entry = { deliver: () => {}, updateMediaMessage: vi.fn() } as unknown as (typeof sockets)[number];
     const process = (handler: typeof entry.deliver) => void (entry.deliver = handler);
     entry.ev = Object.assign(new EventEmitter(), { flush: () => {}, process });
     sockets.push(entry);
     const ws = Object.assign(new EventEmitter(), { isOpen: true });
     entry.ev.on('connection.update', ({ connection }) => (ws.isOpen = connection !== 'close'));
-    return { ev: entry.ev, ws, end: () => {}, groupFetchAllParticipating };
+    return { ev: entry.ev, ws, end: () => {}, groupFetchAllParticipating, updateMediaMessage: entry.updateMediaMessage };
   });
   return { sockets, groupFetchAllParticipating };
 }
@@ -146,5 +150,28 @@ it('does not judge a photo by a group list that an older connection gets late', 
   await new Promise((resolve) => setImmediate(resolve));
   answers[1]!({ ...group(GROUP, 'Daycare'), ...group(JOINED, 'Daycare') });
   await expect.poll(queued).toEqual([`${JOINED}:B`]);
+  db.close();
+});
+
+it('has expired media uploaded again through the next connection when the first is lost', async () => {
+  const query = async () => group(GROUP, 'Daycare');
+  const { sockets } = fakeSockets([query, query]);
+  const { db, queued } = await startDaemon();
+  await expect.poll(() => sockets.length).toBe(1);
+  sockets[0]!.ev.emit('connection.update', { connection: 'open' });
+  sockets[0]!.deliver(photo('A'));
+  await expect.poll(queued).toEqual([`${GROUP}:A`]);
+
+  vi.mocked(downloadMediaMessage).mockImplementationOnce((async (m, _type, _options, ctx) => {
+    await ctx!.reuploadRequest(m);
+    return Buffer.from('expired photo');
+  }) as typeof downloadMediaMessage);
+  sockets[0]!.ev.emit('connection.update', { connection: 'close' });
+  sockets[0]!.deliver(photo('B'));
+  await expect.poll(() => (pass(1_000), sockets.length)).toBe(2);
+  expect(queued()).toEqual([`${GROUP}:A`]);
+  sockets[1]!.ev.emit('connection.update', { connection: 'open' });
+  await expect.poll(queued).toEqual([`${GROUP}:A`, `${GROUP}:B`]);
+  expect(sockets.map(({ updateMediaMessage }) => updateMediaMessage.mock.calls.length)).toEqual([0, 1]);
   db.close();
 });

@@ -41,6 +41,16 @@ it.each([404, 410])('has expired media uploaded again and downloads it (%s)', as
   expect(JSON.stringify(logger.info.mock.calls)).not.toContain('15550000001');
 });
 
+it('asks again when the connection was lost while asking', async () => {
+  let asked = 0;
+  const { extract } = setup(async (m) => {
+    if (asked++ === 0) throw new Error('Connection Closed');
+    m.message!.imageMessage!.directPath = '/new';
+    return m;
+  });
+  expect((await extract())?.buffer.toString()).toBe('photo');
+});
+
 it('gives up when the phone does not answer, and asks only once', async () => {
   const { extract, sock, fetched } = setup(() => new Promise(() => {}));
   await expect(extract()).rejects.toThrow('media has expired');
