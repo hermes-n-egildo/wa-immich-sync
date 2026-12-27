@@ -101,4 +101,18 @@ describe('handleBackfillMessage', () => {
     expect(calls[0][1].text).toContain('already queued: 1');
     expect(calls[0][1].text).toContain('already in Immich: 0');
   });
+
+  it('reports a failure when the zip has expired and the phone does not answer', async () => {
+    const download = vi.fn((m: WAMessage, _type: unknown, _options: unknown, ctx: { reuploadRequest: (m: WAMessage) => Promise<WAMessage> }) =>
+      ctx.reuploadRequest(m),
+    );
+    const deps = makeDeps({ download, reuploadTimeoutMs: 20 });
+    const sendMessage = vi.fn(async () => {});
+    const sock = { updateMediaMessage: () => new Promise(() => {}), sendMessage } as never;
+
+    expect(await handleBackfillMessage(sock, zipMsg(), deps as never)).toBe(true);
+    expect(sendMessage).toHaveBeenCalledExactlyOnceWith('backfill@g.us', {
+      text: expect.stringContaining('media has expired'),
+    });
+  });
 });

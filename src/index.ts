@@ -207,7 +207,15 @@ async function main(): Promise<void> {
   // (photos queued while the host was off land exactly in that batch). Hold
   // all message processing until the first whitelist resolution succeeds, even if
   // that takes another connection: WhatsApp does not send them again.
-  const whitelistGate = createGate();
+  //
+  // The same on later connections, for groups not on the list yet: one may have been
+  // joined or renamed while offline. Those already on it need not wait.
+  let whitelistGate = createGate();
+  const groupsKnown = new WeakSet<WASocket>();
+  const waitForGroups = async (sock: WASocket, jid?: string): Promise<void> => {
+    if (groupsKnown.has(sock) || (jid && whitelistJids.has(jid))) return;
+    await whitelistGate.wait();
+  };
 
   /** Everything that works from a list of the whitelisted groups, once that is known. */
   function watchGroups(sock: WASocket): void {
@@ -276,8 +284,8 @@ async function main(): Promise<void> {
     updateOutgoing: reactor?.updateOutgoing,
     onMessage: async (sock, m) => {
       noteWaActivity();
-      await whitelistGate.wait();
       const jid = m.key?.remoteJid ?? '';
+      await waitForGroups(sock, jid);
 
       // Zip archives dropped in the dedicated backfill group are imported, not
       // treated as normal media. Exact jid only: a group's subject is chosen by
@@ -303,7 +311,7 @@ async function main(): Promise<void> {
     },
     onHistory: config.backfill
       ? async (sock, messages) => {
-          await whitelistGate.wait();
+          await waitForGroups(sock);
           const batchTally: Record<string, number> = {};
           for (const m of messages) {
             noteAnchor(m);
@@ -328,6 +336,8 @@ async function main(): Promise<void> {
         entries: config.whitelist,
         logger,
         onResolved: (resolved, groups) => {
+          // A newer connection took over in the meantime, and looks them up itself.
+          if (currentSock !== sock) return;
           ingest.setGroups(resolved);
           whitelistJids.clear();
           for (const g of resolved) whitelistJids.add(g.jid);
@@ -336,16 +346,17 @@ async function main(): Promise<void> {
             { count: resolved.length, groups: resolved.map((g) => g.name) },
             'whitelist resolved',
           );
-          // Only here, so a failed lookup never reuses an older whitelist to
-          // post. Skipped if a newer connection took over in the meantime.
-          if (currentSock === sock) reactor?.connect(sock, whitelistJids);
+          // Only here, so a failed lookup never reuses an older whitelist to post.
+          reactor?.connect(sock, whitelistJids);
+          groupsKnown.add(sock);
           whitelistGate.open();
+          whitelistGate = createGate(); // for the next connection
 
           // Dedicated backfill group.
           if (config.backfillGroupJid && !groups.some((g) => g.id === config.backfillGroupJid)) {
             logger.warn({ jid: config.backfillGroupJid }, 'backfill group not among joined groups');
           }
-          if (currentSock === sock) watchGroups(sock);
+          watchGroups(sock);
         },
         // Capture keeps its groups until the next connection, as before: a
         // rename should stop us posting at once, but not cost anyone a photo.

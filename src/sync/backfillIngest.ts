@@ -2,7 +2,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import AdmZip from 'adm-zip';
-import { downloadMediaMessage, type WAMessage, type WASocket } from '@whiskeysockets/baileys';
+import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
+import { mediaDownload, type DownloadDeps } from '../wa/downloadMedia.ts';
 import type { DedupStore } from './dedupStore.ts';
 import type { OutboxStore } from './outboxStore.ts';
 import { importFolder } from './importFolder.ts';
@@ -15,15 +16,13 @@ type IngestLogger = {
   error: (...a: unknown[]) => void;
 };
 
-export interface BackfillIngestDeps {
+export interface BackfillIngestDeps extends DownloadDeps {
   outbox: Pick<OutboxStore, 'has' | 'enqueue'>;
   dedup: Pick<DedupStore, 'has'>;
   outboxDir: string;
   logger: IngestLogger;
   /** Album used when a zip arrives with no caption. */
   defaultAlbum: string;
-  /** Injectable downloader for tests. */
-  download?: typeof downloadMediaMessage;
 }
 
 /** Locate a documentMessage through the common WhatsApp wrappers. */
@@ -73,14 +72,8 @@ export async function handleBackfillMessage(
 
   const tmp = mkdtempSync(join(tmpdir(), 'wa-backfill-'));
   try {
-    const download = deps.download ?? downloadMediaMessage;
     const normalized = { key: m.key, message: { documentMessage: found.doc } } as WAMessage;
-    const buffer = (await download(
-      normalized,
-      'buffer',
-      {},
-      { reuploadRequest: sock.updateMediaMessage } as never,
-    )) as Buffer;
+    const buffer = await mediaDownload(sock, normalized, deps)();
 
     deps.logger.info({ bytes: buffer.length }, 'backfill: unzipping');
     new AdmZip(buffer).extractAllTo(tmp, /* overwrite */ true);

@@ -196,6 +196,13 @@ sending can still arrive, and a member's device can still ask for an earlier one
 again. Media from that group is still copied until the next reconnect. Files that
 come from a chat export get no reactions.
 
+## Media that arrives late
+
+WhatsApp deletes media from its servers after some time. If a photo or video is already gone when
+its message arrives, for example after the bot was off for weeks, the bot asks the phone of its own
+WhatsApp account to upload it again. That phone must be online and still have the file. The bot
+waits up to a minute for it, then logs an error and goes on with the next message.
+
 ## Backfill (older media)
 
 WhatsApp only delivers a limited, recent slice of history to a newly linked device, and it
