@@ -113,6 +113,40 @@ it('ends the connection and tells the app when the login data fails', async () =
   expect(sockAt(0).end).toHaveBeenCalledOnce();
 });
 
+it('reports once that it caught up, when no offline message has arrived for a while', async () => {
+  vi.useFakeTimers();
+  const onCaughtUp = vi.fn();
+  const start = async () => {
+    await startWaClient({ authDir: '/tmp/does-not-matter', syncFullHistory: false, logger, onMessage: () => {}, onCaughtUp });
+    const { value } = sockFactory.mock.results.at(-1)! as { value: FakeSock & { ev: { process: ReturnType<typeof vi.fn> } } };
+    const deliver = value.ev.process.mock.calls[0]![0] as (events: object) => void;
+    return { sock: value, message: (type: string) => deliver({ 'messages.upsert': { type, messages: [] } }) };
+  };
+  const { sock, message } = await start();
+  open(sock);
+  message('append');
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(onCaughtUp).not.toHaveBeenCalled();
+
+  sock.ev.emit('connection.update', { receivedPendingNotifications: true });
+  await vi.advanceTimersByTimeAsync(4_000);
+  message('append');
+  await vi.advanceTimersByTimeAsync(4_000);
+  expect(onCaughtUp).not.toHaveBeenCalled();
+  message('notify'); // a live one: a busy chat must not put it off
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(onCaughtUp).toHaveBeenCalledExactlyOnceWith(sock);
+  message('append');
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(onCaughtUp).toHaveBeenCalledOnce();
+
+  const next = await start();
+  next.sock.ev.emit('connection.update', { receivedPendingNotifications: true });
+  close(next.sock, 401);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(onCaughtUp).toHaveBeenCalledOnce();
+});
+
 describe('startWaClient reconnect scheduling', () => {
   it('invokes onReconnectScheduled when the connection closes for a non-logout reason', async () => {
     vi.useFakeTimers();
