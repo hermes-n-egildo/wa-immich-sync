@@ -1,6 +1,6 @@
-import { existsSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { useSqliteAuthState, type AuthenticationState, type SignalDataTypeMap, type SignalKeyStore } from '@whiskeysockets/baileys';
+import { useSqliteAuthState, type AuthenticationState, type KeyPair, type SignalDataTypeMap, type SignalKeyStore } from '@whiskeysockets/baileys';
 import Database from 'better-sqlite3';
 import type { Logger } from '../logger.ts';
 import { openDb } from '../sync/db.ts';
@@ -26,22 +26,24 @@ const retire = new Map<string, () => void>();
 export async function openLogin(authDir: string, logger: Logger, onFailure: () => void): Promise<Login> {
   const path = join(authDir, 'auth.db');
   retire.get(path)?.();
-  const isNew = !existsSync(path);
   let database: Database.Database | undefined;
   try {
+    mkdirSync(authDir, { recursive: true });
+    if (!makeDirPrivate(authDir)) {
+      logger.warn({ authDir }, 'other users may be able to access the login data; the user this runs as must own it');
+    }
+    // Create it only if it is known not to exist, so not on a disk error. If it was in
+    // use before, it has been lost, and may come back, for example with its mount.
+    if (!statSync(path, { throwIfNoEntry: retire.has(path) })) await createLogin(path);
     database = openDb(path);
-    // Baileys would take a file without credentials, such as an empty one, for a new
-    // installation. There are always some, because they are saved below.
-    if (!isNew && !database.prepare('SELECT 1 FROM creds').get()) {
+    // Baileys would take a file without credentials, such as an empty one, for a new installation.
+    if (!database.prepare('SELECT 1 FROM creds').get()) {
       throw Object.assign(new Error(), { code: 'NO_CREDENTIALS' });
     }
     const { state, saveCreds } = await useSqliteAuthState({ dbPath: path, database });
     // Baileys has just lowered this. WhatsApp does not send a message again once it
     // is confirmed, so the keys that came with it must survive a power loss.
     database.pragma('synchronous = FULL');
-    if (!makeDirPrivate(authDir)) {
-      logger.warn({ authDir }, 'other users may be able to access the login data; the user this runs as must own it');
-    }
     await skipLostPreKeys(state, logger);
     // Fail now if nothing can be saved, while WhatsApp still keeps the messages.
     await saveCreds();
@@ -75,6 +77,7 @@ export async function openLogin(authDir: string, logger: Logger, onFailure: () =
       }
     };
     const { keys } = state;
+    const listIds = database.prepare('SELECT id FROM signal_keys WHERE type = ?').pluck();
     return {
       state: {
         creds: state.creds,
@@ -84,7 +87,16 @@ export async function openLogin(authDir: string, logger: Logger, onFailure: () =
               throw fail(err);
             }),
           set: (data) => save(() => keys.set(data)),
-          listIds: keys.listIds,
+          // Baileys' own keeps a query open, and nothing can be saved during that.
+          listIds: async function* (type) {
+            let ids: unknown[];
+            try {
+              ids = listIds.all(type);
+            } catch (err) {
+              throw fail(err);
+            }
+            yield* ids as string[];
+          },
         },
       },
       // `save` has already reported it.
@@ -92,10 +104,26 @@ export async function openLogin(authDir: string, logger: Logger, onFailure: () =
     };
   } catch (err) {
     database?.close();
-    // Otherwise the next attempt would take what is left for a damaged login.
-    if (isNew) databaseFiles(path).forEach((file) => rmSync(file, { force: true }));
     throw withoutSecrets(`cannot open the WhatsApp login data in ${path}`, err);
   }
+}
+
+/**
+ * Create the login data of a new installation. It is put in place once it is complete,
+ * so that an interrupted first start is not taken for a damaged login.
+ */
+async function createLogin(path: string): Promise<void> {
+  const draft = `${path}.new`;
+  // SQLite would add what it finds in files left next to a database that was deleted.
+  [...databaseFiles(draft), ...databaseFiles(path).slice(1)].forEach((file) => rmSync(file, { force: true }));
+  const database = openDb(draft);
+  try {
+    const { saveCreds } = await useSqliteAuthState({ dbPath: draft, database });
+    await saveCreds();
+  } finally {
+    database.close();
+  }
+  renameSync(draft, path);
 }
 
 /**
@@ -111,13 +139,21 @@ async function readKeys<T extends keyof SignalDataTypeMap>(
   const found = {};
   for (const id of ids) {
     try {
-      Object.assign(found, await keys.get(type, [id]));
+      const key = await keys.get(type, [id]);
+      if (type === 'pre-key' && key[id] && !isKeyPair(key[id])) throw new Error('incomplete');
+      Object.assign(found, key);
     } catch (err) {
       if (err instanceof Database.SqliteError) throw err;
       logger.error({ type }, 'ignoring a damaged WhatsApp key');
     }
   }
   return found;
+}
+
+/** Baileys would offer WhatsApp a pre-key without checking it. */
+function isKeyPair(value: unknown): boolean {
+  const { public: pub, private: priv } = value as Partial<KeyPair>;
+  return pub?.length === 32 && priv?.length === 32;
 }
 
 /**
