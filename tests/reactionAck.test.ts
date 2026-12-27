@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import makeWASocket, { initAuthCreds, type WASocket } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { AWAIT_SERVER_ACK } from '../src/sync/reactions.ts';
@@ -17,7 +17,7 @@ afterEach(() => {
   for (const fn of cleanups.splice(0).reverse()) fn();
 });
 
-async function connect(): Promise<WASocket> {
+async function connect(checkOutgoing?: () => void): Promise<WASocket> {
   const store = new Map<string, unknown>();
   const server = await silentWaServer();
   cleanups.push(server.close);
@@ -40,6 +40,10 @@ async function connect(): Promise<WASocket> {
     cachedGroupMetadata: async () =>
       ({ id: GROUP, subject: 'g', owner: undefined, addressingMode: 'lid', participants: [{ id: ME.lid }] }) as never,
     defaultQueryTimeoutMs: 2_000,
+    patchMessageBeforeSending: (message) => {
+      checkOutgoing?.();
+      return message;
+    },
     logger: pino({ level: 'silent' }),
   });
   cleanups.push(() => sock.end(undefined));
@@ -89,4 +93,20 @@ it('rejects when the server refuses it', async () => {
 it('rejects when the server never answers', async () => {
   const sock = await connect();
   await expect(react(sock, 'R3').done).rejects.toThrow('Timed Out');
+});
+
+it('lets the last check cancel a first send and a resend', async () => {
+  const sock = await connect(() => {
+    throw new Error('out of date');
+  });
+  const written = vi.spyOn(sock.ws, 'send');
+  await expect(react(sock, 'R4').done).rejects.toThrow('out of date');
+  // How Baileys answers a device that asks for a message again.
+  const resend = sock.relayMessage(
+    GROUP,
+    { reactionMessage: { key: { remoteJid: GROUP, id: 'A1' }, text: 'X' } },
+    { messageId: 'R4', participant: { jid: '900000000002@lid', count: 1 } },
+  );
+  await expect(resend).rejects.toThrow('out of date');
+  expect(written).not.toHaveBeenCalled();
 });

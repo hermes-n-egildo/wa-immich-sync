@@ -203,6 +203,60 @@ async function main(): Promise<void> {
   // all message processing until the first whitelist resolution completes.
   const whitelistGate = createGate();
 
+  /** Everything that works from a list of the whitelisted groups, once that is known. */
+  function watchGroups(sock: WASocket): void {
+    // Gap detection. Reports only — Phase 3 adds the catch-up traversal that
+    // recovers the window. Before the early return below, so it still runs with
+    // BACKFILL=false.
+    try {
+      const gaps = detectGaps({
+        lastKnown: lastCapturedByGroup(db),
+        groupJids: [...whitelistJids],
+        now: Date.now(),
+        thresholdMs: alertSettings.gapThresholdMs,
+      });
+      for (const gap of gaps) {
+        logger.warn({ ...gap }, 'gap detected');
+        // void + .catch, not await: raise() can hang on a half-open
+        // WhatsApp socket, and awaiting it here would stall onReady for
+        // this connection generation — backfill anchor seeding and pump
+        // start below would never run. Keyed per group so one quiet group
+        // cannot cool down the alert for every other group.
+        void alerter
+          .raise(
+            `gap:${gap.groupJid}`,
+            `wa-immich-sync: ${describeGap(gap)}. If the daemon was down, that window ` +
+              'is not recovered automatically — re-import a chat export to fill it.',
+          )
+          .catch((err) => logger.warn({ err: (err as Error).message }, 'gap alert threw'));
+      }
+    } catch (err) {
+      logger.warn({ err: (err as Error).message }, 'gap detection failed');
+    }
+
+    if (!config.backfill) return;
+
+    // Seed the backfill cursor from the dedup DB. WhatsApp's on-connect
+    // history sync times out in some links (no messaging-history.set ever
+    // fires), leaving anchors empty so the pump never pages. Seeding from the
+    // newest known message lets on-demand fetchMessageHistory page backward
+    // and recover gaps without re-pairing.
+    for (const seed of dedup.newestByGroup()) {
+      if (!whitelistJids.has(seed.group_jid)) continue;
+      anchors.note(
+        seed.group_jid,
+        { remoteJid: seed.group_jid, id: seed.raw_id, fromMe: false },
+        Math.floor(seed.created_at / 1000),
+      );
+      logger.info({ jid: seed.group_jid, anchor: seed.raw_id }, 'backfill: seeded from dedup db');
+    }
+
+    // Restart the pump on each (re)connect with the live socket; anchors persist.
+    backfill?.stop();
+    backfill = startBackfill({ sock, groupJids: [...whitelistJids], anchors, logger });
+    logger.info({ groups: whitelistJids.size }, 'backfill: pump started');
+  }
+
   await startWaClient({
     authDir: getWaAuthDir(),
     syncFullHistory: config.backfill,
@@ -213,6 +267,7 @@ async function main(): Promise<void> {
     // message or connection-open counts immediately rather than waiting for
     // the next keepalive.
     onFrame: noteWaActivity,
+    checkOutgoing: reactor?.checkOutgoing,
     onMessage: async (sock, m) => {
       noteWaActivity();
       await whitelistGate.wait();
@@ -262,6 +317,7 @@ async function main(): Promise<void> {
       noteWaActivity();
       logger.info('ready — resolving groups');
 
+      let groupsWatched = false;
       await watchWhitelist({
         sock,
         entries: config.whitelist,
@@ -277,7 +333,11 @@ async function main(): Promise<void> {
           );
           // Only here, so a failed lookup never reuses an older whitelist to
           // post. Skipped if a newer connection took over in the meantime.
-          if (currentSock === sock) reactor?.connect(sock, whitelistJids);
+          if (currentSock === sock) {
+            reactor?.connect(sock, whitelistJids);
+            // A first lookup that failed: they started with the groups known then.
+            if (groupsWatched) watchGroups(sock);
+          }
 
           // Dedicated backfill group.
           if (config.backfillGroupJid && !groups.some((g) => g.id === config.backfillGroupJid)) {
@@ -293,57 +353,8 @@ async function main(): Promise<void> {
       // against the previous (or empty) whitelist, same as before this gate.
       whitelistGate.open();
 
-      // Gap detection. Reports only — Phase 3 adds the catch-up traversal that
-      // recovers the window. Runs after the whitelist is resolved so
-      // whitelistJids is populated, and before the early return below, so it
-      // still runs with BACKFILL=false.
-      try {
-        const gaps = detectGaps({
-          lastKnown: lastCapturedByGroup(db),
-          groupJids: [...whitelistJids],
-          now: Date.now(),
-          thresholdMs: alertSettings.gapThresholdMs,
-        });
-        for (const gap of gaps) {
-          logger.warn({ ...gap }, 'gap detected');
-          // void + .catch, not await: raise() can hang on a half-open
-          // WhatsApp socket, and awaiting it here would stall onReady for
-          // this connection generation — backfill anchor seeding and pump
-          // start below would never run. Keyed per group so one quiet group
-          // cannot cool down the alert for every other group.
-          void alerter
-            .raise(
-              `gap:${gap.groupJid}`,
-              `wa-immich-sync: ${describeGap(gap)}. If the daemon was down, that window ` +
-                'is not recovered automatically — re-import a chat export to fill it.',
-            )
-            .catch((err) => logger.warn({ err: (err as Error).message }, 'gap alert threw'));
-        }
-      } catch (err) {
-        logger.warn({ err: (err as Error).message }, 'gap detection failed');
-      }
-
-      if (!config.backfill) return;
-
-      // Seed the backfill cursor from the dedup DB. WhatsApp's on-connect
-      // history sync times out in some links (no messaging-history.set ever
-      // fires), leaving anchors empty so the pump never pages. Seeding from the
-      // newest known message lets on-demand fetchMessageHistory page backward
-      // and recover gaps without re-pairing.
-      for (const seed of dedup.newestByGroup()) {
-        if (!whitelistJids.has(seed.group_jid)) continue;
-        anchors.note(
-          seed.group_jid,
-          { remoteJid: seed.group_jid, id: seed.raw_id, fromMe: false },
-          Math.floor(seed.created_at / 1000),
-        );
-        logger.info({ jid: seed.group_jid, anchor: seed.raw_id }, 'backfill: seeded from dedup db');
-      }
-
-      // Restart the pump on each (re)connect with the live socket; anchors persist.
-      backfill?.stop();
-      backfill = startBackfill({ sock, groupJids: [...whitelistJids], anchors, logger });
-      logger.info({ groups: whitelistJids.size }, 'backfill: pump started');
+      watchGroups(sock);
+      groupsWatched = true;
     },
     onReconnectScheduled: ({ attempt, delayMs, statusCode }) => {
       if (attempt < alertSettings.reconnectFailures) return;

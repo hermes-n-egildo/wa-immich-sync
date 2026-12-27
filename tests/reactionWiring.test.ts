@@ -10,8 +10,12 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 const G = '111@g.us';
 
-const mocks = vi.hoisted(() => ({ startWaClient: vi.fn() }));
+const mocks = vi.hoisted(() => ({ startWaClient: vi.fn(), startBackfill: vi.fn(() => ({ stop: () => {} })) }));
 vi.mock('../src/wa/client.ts', () => ({ startWaClient: mocks.startWaClient }));
+vi.mock('../src/sync/backfill.ts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/sync/backfill.ts')>()),
+  startBackfill: mocks.startBackfill,
+}));
 vi.mock('@whiskeysockets/baileys', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@whiskeysockets/baileys')>()),
   downloadMediaMessage: vi.fn(async () => Buffer.from('photo')),
@@ -37,6 +41,7 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
 
 let dir: string;
 beforeEach(() => {
+  mocks.startBackfill.mockClear();
   dir = mkdtempSync(join(tmpdir(), 'wa-reaction-wiring-'));
   vi.resetModules();
   mocks.startWaClient.mockReset().mockResolvedValue(undefined);
@@ -109,4 +114,42 @@ it('still captures when reactions cannot start', async () => {
   const db = new Database(join(dir, 'synced.db'), { readonly: true });
   expect(db.prepare('SELECT COUNT(*) AS n FROM outbox').get()).toEqual({ n: 1 });
   db.close();
+});
+
+it('captures and backfills once a late whitelist lookup succeeds, with reactions off', async () => {
+  vi.stubEnv('SYNC_REACTION_EMOJI', '');
+  vi.stubEnv('STORED_REACTION_EMOJI', '');
+  vi.stubEnv('BACKFILL', 'true');
+  const opts = await boot();
+  expect(opts.checkOutgoing).toBeUndefined();
+  const sock = fakeSock();
+  let lookUpAgain!: () => void;
+  const { setTimeout: realSetTimeout } = globalThis;
+  vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => {
+    if (ms !== undefined && ms >= 4_000 && ms <= 6_000) lookUpAgain = fn;
+    return realSetTimeout(() => {}, 0);
+  }) as never);
+  sock.groupFetchAllParticipating.mockRejectedValueOnce(new Error('timed out'));
+  await opts.onReady(sock);
+  vi.mocked(setTimeout).mockRestore();
+  expect(mocks.startBackfill).toHaveBeenLastCalledWith(expect.objectContaining({ groupJids: [] }));
+
+  lookUpAgain();
+  await settle();
+  expect(mocks.startBackfill).toHaveBeenCalledTimes(2);
+  expect(mocks.startBackfill).toHaveBeenLastCalledWith(expect.objectContaining({ sock, groupJids: [G] }));
+  await opts.onMessage(sock, photo('A1'));
+  const db = new Database(join(dir, 'synced.db'), { readonly: true });
+  expect(db.prepare('SELECT COUNT(*) AS n FROM outbox').get()).toEqual({ n: 1 });
+  db.close();
+});
+
+it('checks reactions once more before they leave, and starts backfill once per connection', async () => {
+  vi.stubEnv('BACKFILL', 'true');
+  const opts = await boot();
+  await opts.onReady(fakeSock());
+  expect(mocks.startBackfill).toHaveBeenCalledTimes(1);
+  const reaction = (jid: string) => ({ reactionMessage: { key: { remoteJid: jid, id: 'A1' }, text: '✅' } });
+  expect(() => opts.checkOutgoing!(reaction(G))).not.toThrow();
+  expect(() => opts.checkOutgoing!(reaction('other@g.us'))).toThrow('whitelist');
 });

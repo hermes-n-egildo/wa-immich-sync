@@ -9,7 +9,7 @@ import { DedupStore } from '../src/sync/dedupStore.ts';
 import { startDrain } from '../src/sync/drain.ts';
 import { createIngest } from '../src/sync/ingest.ts';
 import { OutboxStore } from '../src/sync/outboxStore.ts';
-import { AWAIT_SERVER_ACK, createReactor, ReactionStore, startReactions, type ReactorDeps } from '../src/sync/reactions.ts';
+import { AWAIT_SERVER_ACK, createReactor, ReactionStore, startReactions, type ReactionEmojis, type ReactorDeps } from '../src/sync/reactions.ts';
 
 const G = 'g@g.us';
 const DAY = 24 * 60 * 60_000;
@@ -32,15 +32,17 @@ function fakeSock() {
   return { ws, relayMessage, sent, sock: { ws, relayMessage } as never };
 }
 
-function setup(deps: Partial<ReactorDeps> = {}, db: Database.Database = openDb(':memory:')) {
+function setup(
+  { emojis = { captured: '⏳', stored: '✅' }, ...deps }: Partial<ReactorDeps> & { emojis?: ReactionEmojis } = {},
+  db: Database.Database = openDb(':memory:'),
+) {
   const dedup = new DedupStore(db);
   const outbox = new OutboxStore(db);
-  const store = new ReactionStore(db);
+  const store = new ReactionStore(db, emojis);
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
   const clock = { at: Date.now() };
   const reactor = createReactor({
     store,
-    emojis: { captured: '⏳', stored: '✅' },
     logger,
     now: () => clock.at,
     intervalMs: 5,
@@ -310,6 +312,124 @@ describe('progress reactions', () => {
     expect(old.sent()).toEqual(['A1⏳']);
   });
 
+  it('keeps the retry time of a new connection when a send on the old one succeeds late', async () => {
+    const s = setup();
+    const old = fakeSock();
+    let accept!: () => void;
+    old.relayMessage.mockReturnValueOnce(new Promise<void>((resolve) => (accept = resolve)));
+    s.capture();
+    s.reactor.connect(old.sock, [G]);
+    await settle();
+    s.sync();
+    const wa = fakeSock();
+    wa.relayMessage.mockRejectedValue(new Error('Server rejected the message'));
+    s.reactor.connect(wa.sock, [G]);
+    await settle();
+    accept();
+    await settle();
+    expect(wa.sent()).toEqual(['A1✅']);
+  });
+
+  it('serves a retry that is due before newer messages', async () => {
+    const s = setup();
+    const wa = fakeSock();
+    wa.relayMessage.mockRejectedValueOnce(new Error('Server rejected the message'));
+    // New messages keep coming for as long as anything is sent.
+    let n = 0;
+    s.reactor.connect(wa.sock, [G]);
+    s.capture('RETRY');
+    await settle();
+    s.clock.at += 60_000;
+    wa.relayMessage.mockImplementation(async () => {
+      s.clock.at += 1;
+      if (++n < 20) s.capture(`N${n}`);
+    });
+    s.capture('N0');
+    await expect.poll(() => n).toBeGreaterThanOrEqual(20);
+    expect(wa.sent().indexOf('RETRY⏳', 1)).toBeLessThan(3);
+  });
+
+  it('cancels a captured reaction when the upload finishes while it is being prepared', async () => {
+    const s = setup();
+    const wa = fakeSock();
+    const written: string[] = [];
+    let prepared: Promise<unknown> = Promise.resolve();
+    // As Baileys does: look up who to send to, then run the last check.
+    wa.relayMessage.mockImplementation(async (_jid, message) => {
+      await prepared;
+      s.reactor.checkOutgoing(message as never);
+      written.push((message as { reactionMessage: { text: string } }).reactionMessage.text);
+    });
+    let release!: (_?: unknown) => void;
+    prepared = new Promise((resolve) => (release = resolve));
+    s.reactor.connect(wa.sock, [G]);
+    s.capture();
+    await settle();
+    s.sync();
+    release();
+    await settle();
+    // Without waiting for a retry time.
+    expect(written).toEqual(['✅']);
+  });
+
+  it('refuses at the last moment what is out of date, also when a device asks for it again', async () => {
+    const s = setup();
+    const message = (text: string, id = 'A1', jid = G) => ({ reactionMessage: { key: key(id, jid), text } });
+    s.capture();
+    expect(() => s.reactor.checkOutgoing(message('⏳'))).toThrow('whitelist');
+    const wa = fakeSock();
+    s.reactor.connect(wa.sock, [G]);
+    expect(() => s.reactor.checkOutgoing(message('⏳'))).not.toThrow();
+    expect(() => s.reactor.checkOutgoing(message('⏳', 'A1', 'other@g.us'))).toThrow('whitelist');
+    s.sync();
+    expect(() => s.reactor.checkOutgoing(message('⏳'))).toThrow('no longer queued');
+    expect(() => s.reactor.checkOutgoing(message('✅'))).not.toThrow();
+    s.reactor.setGroups(wa.sock, []);
+    expect(() => s.reactor.checkOutgoing(message('✅'))).toThrow('whitelist');
+    expect(() => s.reactor.checkOutgoing({ conversation: 'summary' })).not.toThrow();
+  });
+
+  it('shows nothing once the seven days are over, even between cleanups', async () => {
+    const s = setup();
+    const wa = fakeSock();
+    s.reactor.connect(wa.sock, []);
+    s.capture();
+    s.sync();
+    await settle();
+    s.clock.at += 7 * DAY + 1000;
+    vi.spyOn(s.store, 'tidy').mockImplementationOnce(() => {}); // the hourly one
+    s.reactor.setGroups(wa.sock, [G]);
+    await settle();
+    expect(wa.sent()).toEqual([]);
+    expect(s.owed()).toEqual([]);
+  });
+
+  it.each([
+    [{ stored: '✅' }, 'captured'],
+    [{ captured: '⏳' }, 'stored'],
+  ])('clears a backlog that needs nothing in one step when only %o is set', async (emojis, stage) => {
+    const before = setup();
+    for (let i = 0; i < 100; i++) before.capture(`A${i}`);
+    if (stage === 'stored') for (let i = 0; i < 100; i++) before.sync(`A${i}`);
+    before.reactor.stop();
+
+    // Reopened with another setting. Not through connect, which cleans up first.
+    const store = new ReactionStore(before.db, emojis);
+    const single = [vi.spyOn(store, 'remove'), vi.spyOn(store, 'awaitStored')];
+    const tidy = vi.spyOn(store, 'tidy');
+    expect(store.next(before.clock.at, [G])).toBeNull();
+    expect(tidy).toHaveBeenCalledTimes(1);
+    for (const spy of single) expect(spy).not.toHaveBeenCalled();
+    expect(before.owed()).toHaveLength(stage === 'stored' ? 0 : 100);
+
+    if (stage === 'captured') {
+      // New ones do not even need that.
+      store.add(`${G}:NEW`, key('NEW'), before.clock.at);
+      expect(store.next(before.clock.at, [G])).toBeNull();
+      expect(tidy).toHaveBeenCalledTimes(1);
+    }
+  });
+
   it('finishes after the process stops and the database file is reopened', async () => {
     const file = join(mkdtempSync(join(tmpdir(), 'reactions-test-')), 'synced.db');
     const before = setup({}, openDb(file));
@@ -396,7 +516,7 @@ describe('progress reactions', () => {
     s.sync('RECENT');
     s.sync('OLD');
     s.db.prepare('UPDATE synced SET created_at = ? WHERE message_id = ?').run(s.clock.at - 8 * DAY, `${G}:OLD`);
-    s.store.tidy(s.clock.at - 7 * DAY);
+    s.store.tidy(s.clock.at);
     expect(s.owed()).toEqual(['QUEUED', 'RECENT']);
   });
 

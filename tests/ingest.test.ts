@@ -192,14 +192,14 @@ describe('ingest', () => {
 
   it('still queues the media when the reaction cannot be recorded', async () => {
     const { ing, db, outbox, sock, trackReaction } = setup();
-    const reactions = new ReactionStore(db);
+    const reactions = new ReactionStore(db, { captured: '⏳' });
     let error: unknown;
     // A really full database: SQLite then rolls back the open transaction, not
     // just the failed statement.
     trackReaction.mockImplementation((id: string, key: object) => {
       db.pragma(`max_page_count = ${db.pragma('page_count', { simple: true })}`);
       try {
-        reactions.add(id, { ...key, participant: 'x'.repeat(1_000_000) });
+        reactions.add(id, { ...key, participant: 'x'.repeat(1_000_000) }, 1);
       } catch (err) {
         error = err;
         throw err;

@@ -88,6 +88,33 @@ describe('startWaClient history filter', () => {
   });
 });
 
+describe('startWaClient sending', () => {
+  it('runs the last check on every message and reuses the group member list', async () => {
+    const checkOutgoing = vi.fn();
+    await startWaClient({
+      authDir: '/tmp/does-not-matter',
+      syncFullHistory: false,
+      logger,
+      onMessage: () => {},
+      checkOutgoing,
+    });
+    const config = sockFactory.mock.calls[0]![0];
+    const message = { conversation: 'hi' };
+    expect(config.patchMessageBeforeSending!(message, [])).toBe(message);
+    expect(checkOutgoing).toHaveBeenCalledWith(message);
+    checkOutgoing.mockImplementation(() => {
+      throw new Error('out of date');
+    });
+    expect(() => config.patchMessageBeforeSending!(message, [])).toThrow('out of date');
+
+    const groupMetadata = vi.fn(async (id: string) => ({ id }));
+    Object.assign(sockAt(0), { groupMetadata });
+    await config.cachedGroupMetadata!('1@g.us');
+    await expect(config.cachedGroupMetadata!('1@g.us')).resolves.toEqual({ id: '1@g.us' });
+    expect(groupMetadata).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('startWaClient reconnect scheduling', () => {
   it('invokes onReconnectScheduled when the connection closes for a non-logout reason', async () => {
     vi.useFakeTimers();
