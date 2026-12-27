@@ -167,9 +167,6 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
       // it has already confirmed to WhatsApp, and drops them after this event.
       // They would not be sent again.
       sock.ev.flush();
-      // It also removes all listeners after this event, but can still be handing
-      // over a message: it confirms one first and waits for that to be sent.
-      queueMicrotask(() => sock.ev.process(deliver));
       const statusCode = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)
         ?.output?.statusCode;
       const loggedOut = statusCode === DisconnectReason.loggedOut;
@@ -213,6 +210,13 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
     if (events['messaging-history.set']) void onHistory(events['messaging-history.set']);
   };
   sock.ev.process(deliver);
+  // Baileys removes all listeners when a connection ends, but can still be handing
+  // over a message: it confirms one first and waits for that to be sent.
+  const { destroy } = sock.ev;
+  sock.ev.destroy = () => {
+    destroy();
+    sock.ev.process(deliver);
+  };
 
   return sock;
 }

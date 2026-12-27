@@ -122,13 +122,16 @@ it('keeps files private where a default ACL overrides the umask', async ({ skip 
   ]);
 });
 
-it('ignores a damaged key without quoting it, so that Baileys asks for a new one', async () => {
+it.each([
+  { damage: 'cut short', sql: `value = 'c2VjcmV0"}'` },
+  { damage: 'of the wrong form', sql: `value = replace(value, '"Buffer"', '"Cuffer"')` },
+])('ignores a key that is $damage without quoting it, so that Baileys asks for a new one', async ({ sql }) => {
   const errors = vi.spyOn(logger, 'error');
   const dir = newDir();
   const sock = await start(dir);
   const { keys } = auth();
   await keys.set({ 'sender-key': { a: Buffer.from('secret'), b: Buffer.from('good') } });
-  openDb(join(dir, 'auth.db')).exec(`UPDATE signal_keys SET value = 'c2VjcmV0"}' WHERE id = 'a'`).close();
+  openDb(join(dir, 'auth.db')).exec(`UPDATE signal_keys SET ${sql} WHERE id = 'a'`).close();
   expect(await keys.get('sender-key', ['a', 'b'])).toEqual({ b: Buffer.from('good') });
   expect(errors.mock.calls).toEqual([[{ type: 'sender-key' }, 'ignoring a damaged WhatsApp key']]);
   expect(sock.end).not.toHaveBeenCalled();
@@ -137,6 +140,7 @@ it('ignores a damaged key without quoting it, so that Baileys asks for a new one
 it.each([
   { damage: 'is empty', content: '' },
   { damage: 'holds no credentials', sql: 'DELETE FROM creds' },
+  { damage: 'holds no credentials Baileys would find', sql: `UPDATE creds SET key = '__cbeds__'` },
   { damage: 'is not a database', content: 'c2VjcmV0'.repeat(200) },
   { damage: 'holds credentials cut short', sql: `UPDATE creds SET value = '{"noiseKey":"c2VjcmV0'` },
   { damage: 'holds no usable credentials', sql: `UPDATE creds SET value = 'null'` },
@@ -291,13 +295,15 @@ describe('reconnecting', () => {
 
   it('does not start over when the login data disappears, and uses it once it is back', async () => {
     const errors = vi.spyOn(logger, 'error');
-    const { dir, id, drop } = await connected();
+    const { dir, id, keys, drop } = await connected();
     renameSync(dir, `${dir}-away`);
     mkdirSync(dir);
+    await expect(keys.set({ session: { '1.0': Buffer.of(1) } })).rejects.toThrow('ENOENT');
+    expect((sockets().results[0]!.value as ReturnType<typeof makeWASocket>).end).toHaveBeenCalledTimes(1);
     drop();
     await expect.poll(() => vi.getTimerCount()).toBe(1);
     vi.advanceTimersByTime(10_000);
-    await expect.poll(() => errors.mock.calls.length).toBe(1);
+    await expect.poll(() => errors.mock.calls.length).toBe(2);
     expect(readdirSync(dir)).toEqual([]);
 
     rmSync(dir, { recursive: true });
@@ -396,9 +402,15 @@ describe('reconnecting', () => {
     sock.ev.buffer();
     sock.ev.emit('messages.upsert', { type: 'append', messages: [{ key: { id: 'A' } }, { key: { id: 'B' } }] });
     expect(received).toEqual([]);
+    // One more becomes ready as soon as the connection has ended.
+    const { flush } = sock.ev;
+    sock.ev.flush = () => {
+      queueMicrotask(() => sock.ev.emit('messages.upsert', { type: 'append', messages: [{ key: { id: 'C' } }] }));
+      return flush();
+    };
     await sock.end(new Error('connection lost'));
     server.close();
-    await expect.poll(() => received).toEqual(['A', 'B']);
+    await expect.poll(() => [...received].sort()).toEqual(['A', 'B', 'C']);
   });
 
   it('processes a message whose confirmation was still being sent when the connection was lost', async () => {
