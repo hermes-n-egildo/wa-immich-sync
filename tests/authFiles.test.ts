@@ -107,14 +107,22 @@ it.each(['null', '{}', '[]', '"text"'])('refuses credentials that are valid JSON
   await expect(start(dir)).rejects.toThrow('npm run pair');
 });
 
-it('still recovers damaged credentials from a good backup', async () => {
+it.each(['{"a', 'null', '{}'])('recovers damaged credentials from a good backup, and keeps that backup good: %s', async (damaged) => {
   const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
   const creds = validCreds();
-  writeFileSync(join(dir, 'creds.json'), creds.slice(0, 50));
+  writeFileSync(join(dir, 'creds.json'), damaged);
   writeFileSync(join(dir, 'creds.json.bak'), creds);
-  await start(dir);
+  const saveCreds = await start(dir);
   const { auth } = vi.mocked(makeWASocket).mock.lastCall![0];
-  expect(auth.creds.registrationId).toBe(JSON.parse(creds).registrationId);
+  const { registrationId } = JSON.parse(creds);
+  expect(auth.creds.registrationId).toBe(registrationId);
+  expect(readFileSync(join(dir, 'creds.json.damaged'), 'utf8')).toBe(damaged);
+
+  // The save moves the current file over the backup before the new one is in place.
+  saveCreds();
+  await expect.poll(() => mode(join(dir, 'creds.json'))).toBe(0o600);
+  for (const name of ['creds.json', 'creds.json.bak'])
+    expect(JSON.parse(readFileSync(join(dir, name), 'utf8')).registrationId).toBe(registrationId);
 });
 
 it('reports a key damaged while running without quoting any of it, and recovers on restart', async () => {

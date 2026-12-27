@@ -233,7 +233,8 @@ to read new media, and group members unable to read its messages. Any such copy 
 to the linked account: store it as a credential and delete it.
 
 If a login file is damaged, for example by a power loss, the next start renames it to `.damaged` and
-WhatsApp exchanges that key again. Damaged credentials (`creds.json`) stop the daemon instead.
+WhatsApp exchanges that key again. Damaged credentials (`creds.json`) are restored from their backup;
+without a good one, the daemon stops.
 
 Files the daemon creates are readable only by the user it runs as, and at startup it removes other
 users' access to `WA_AUTH_DIR`. Other files from an earlier version, such as the dedup database,

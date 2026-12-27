@@ -97,7 +97,7 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
     try {
       const { upgraded, damaged } = await prepareAuthDir(opts.authDir);
       if (damaged > 0) {
-        opts.logger.warn({ damaged }, 'set aside damaged login files; WhatsApp exchanges those keys again');
+        opts.logger.warn({ damaged }, 'set aside damaged login files; they are restored from a backup or exchanged again');
       }
       if (upgraded) opts.logger.info('login data upgraded for Baileys 7');
     } catch (err) {

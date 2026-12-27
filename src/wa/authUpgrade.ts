@@ -56,15 +56,22 @@ async function forgetWhoHasOurKeys(authDir: string): Promise<void> {
 /**
  * Rename damaged files to `.damaged` and return how many there were. A crash or
  * power loss can leave half a file. 6.x treated one as missing; 7.x fails on it
- * every time, while it replaces a missing one. `creds.json` stays: there, an
- * error is better than silently starting over as an unpaired device.
+ * every time, while it replaces a missing one.
+ *
+ * `creds.json`, also if it is JSON but not credentials, only if its backup is
+ * good: the next save would replace that with the damaged file. Otherwise it
+ * stays, because an error is better than silently starting over as an unpaired
+ * device.
  */
 async function setAsideDamaged(authDir: string): Promise<number> {
   let damaged = 0;
   for (const name of await readdir(authDir)) {
-    if (!/\.json(\.bak)?$/.test(name) || name.startsWith('creds.json')) continue;
+    if (!/\.json(\.bak)?$/.test(name) || name === 'creds.json.bak') continue;
     const path = join(authDir, name);
-    if (parse(await readFile(path, 'utf8')) !== undefined) continue;
+    const content = await readJson(path);
+    if (name === 'creds.json') {
+      if (isCreds(content) || !isCreds(await readJson(`${path}.bak`))) continue;
+    } else if (content !== undefined) continue;
     await rename(path, `${path}.damaged`);
     damaged++;
   }
@@ -97,11 +104,9 @@ async function copyReceivedKeys(authDir: string): Promise<void> {
  */
 export async function assertUsableCreds(authDir: string): Promise<void> {
   for (const name of ['creds.json', 'creds.json.bak']) {
-    const path = join(authDir, name);
-    const creds = existsSync(path) ? parse(await readFile(path, 'utf8')) : undefined;
+    const creds = await readJson(join(authDir, name));
     if (creds === undefined) continue;
-    const { noiseKey, signedIdentityKey, signedPreKey } = (creds ?? {}) as Record<string, unknown>;
-    if (!noiseKey || !signedIdentityKey || !signedPreKey) throw new Error(`${name} holds no credentials`);
+    if (!isCreds(creds)) throw new Error(`${name} holds no credentials`);
     return;
   }
 }
@@ -130,8 +135,15 @@ async function publish(path: string, content: string): Promise<void> {
   await rename(`${path}.tmp`, path);
 }
 
-/** The parsed text, or undefined if it is not JSON. */
-function parse(text: string): unknown {
+function isCreds(value: unknown): boolean {
+  const { noiseKey, signedIdentityKey, signedPreKey } = (value ?? {}) as Record<string, unknown>;
+  return Boolean(noiseKey && signedIdentityKey && signedPreKey);
+}
+
+/** The content of a file, or undefined if it is missing or not JSON. */
+async function readJson(path: string): Promise<unknown> {
+  if (!existsSync(path)) return undefined;
+  const text = await readFile(path, 'utf8');
   try {
     return JSON.parse(text);
   } catch {
