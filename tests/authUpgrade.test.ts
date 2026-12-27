@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -186,6 +186,16 @@ describe('upgradeAuthDir', () => {
     await upgradeAuthDir(dir);
     expect(readdirSync(dir).sort()).toEqual([UPGRADE_MARKER, ...Object.keys(files)].sort());
     expect(await upgradeAuthDir(join(dir, 'new'))).toBe(true);
+  });
+
+  it('leaves no record of who has our group key when a later step fails', async () => {
+    const groups = Array.from({ length: 20 }, (_, i) => `sender-key-memory-${i}@g.us.json`);
+    const dir = authDir(Object.fromEntries([...groups, ...groups.map((n) => `${n}.bak`)].map((n) => [n, '{}'])));
+    mkdirSync(join(dir, 'app-state.json'));
+    mkdirSync(join(dir, 'session.json'));
+    await expect(upgradeAuthDir(dir)).rejects.toMatchObject({ code: 'EISDIR' });
+    // No marker either, so the next start tries again.
+    expect(readdirSync(dir).sort()).toEqual(['app-state.json', 'session.json']);
   });
 
   // Root ignores directory permissions.

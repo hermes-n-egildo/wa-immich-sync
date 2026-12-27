@@ -100,7 +100,16 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
     }
   }
 
-  const { state, saveCreds } = await useMultiFileAuthState(opts.authDir);
+  const { state, saveCreds } = await useMultiFileAuthState(opts.authDir).catch(
+    (err: NodeJS.ErrnoException) => {
+      // Not the original error: for a damaged file it quotes part of the content,
+      // which would put a piece of the login secrets in the log.
+      throw new Error(
+        `cannot read the WhatsApp login data in ${opts.authDir} (${err.code ?? err.name}); ` +
+          'if it is damaged, delete the directory and run `npm run pair` again',
+      );
+    },
+  );
   // Keep Baileys' own logging quiet; our app logger handles the useful events.
   const waLogger = pino({ level: 'warn' });
 

@@ -140,7 +140,7 @@ All configuration is via environment variables (see `.env.example`):
 | `BACKFILL` | | `true` | Request WhatsApp history sync on link |
 | `SYNC_REACTION_EMOJI` | | off | Reaction added once a photo or video is saved on this machine and queued for upload, e.g. `⏳`. See [Progress reactions](#progress-reactions) |
 | `STORED_REACTION_EMOJI` | | off | Reaction that replaces it once the file is in Immich and in its album, e.g. `✅` |
-| `WA_AUTH_DIR` | | `./data/auth` | Where Baileys stores auth |
+| `WA_AUTH_DIR` | | `./data/auth` | Where Baileys stores auth. Use a directory for nothing else |
 | `DEDUP_DB` | | `./data/synced.db` | sqlite dedup database |
 | `OUTBOX_DIR` | | `./data/outbox` | Where media is staged before upload. Must be a directory used for nothing else: the daemon refuses to start if it is the same as, contains, or sits inside `WA_AUTH_DIR` or the `DEDUP_DB` **file** itself (not just its parent directory — `OUTBOX_DIR=./data/outbox` alongside `DEDUP_DB=./data/synced.db` is the shipped default and stays legal), and it also refuses to start if the directory already has unrelated files in it. Its startup sweep deletes every unrecognised file from this directory, so give it a dedicated, empty directory. |
 | `DRAIN_INTERVAL_MS` | | `30000` | How often the drain loop checks for due rows (plus one immediate pass on boot) |
@@ -243,15 +243,18 @@ stack, see the commented `networks:` block in `docker-compose.yml`.
 
 ### Upgrading from Baileys 6.x, and going back
 
-Baileys 7 rewrites part of the WhatsApp login data (`WA_AUTH_DIR`) in a form 6.x cannot read. Stop
-the daemon and copy that directory before upgrading. The directory itself must be writable, not only
-the files in it. The first start converts the saved group keys once and leaves a
-`baileys-7-upgrade-done` file there.
+Baileys 7 rewrites part of the WhatsApp login data (`WA_AUTH_DIR`) in a form 6.x cannot read. The
+directory itself must be writable, not only the files in it, and must be used for nothing else. The
+first start converts the saved group keys once and leaves a `baileys-7-upgrade-done` file there.
 
-To go back, stop the daemon, replace the **whole** directory with that copy, then start the old
-version; changing only the code leaves sessions it cannot find. The copy grants access to the linked
-account, so store it as a credential and delete it when it is no longer needed. The dedup database
-and the outbox are not affected.
+To go back, stop the daemon, delete the contents of `WA_AUTH_DIR`, start the old version and pair
+again; also remove the old entry under WhatsApp → Linked devices. The dedup database and the outbox
+are not affected.
+
+Do not go back by restoring an older copy of `WA_AUTH_DIR`, unless the new version never connected.
+WhatsApp's encryption keys move on with every message, so with an old copy the daemon may be unable
+to read new media, and group members unable to read its messages. Any such copy still grants access
+to the linked account: store it as a credential and delete it.
 
 Files the daemon creates are readable only by the user it runs as, and at startup it removes other
 users' access to `WA_AUTH_DIR`.

@@ -2,6 +2,7 @@ import { chmodSync, mkdirSync, mkdtempSync, statSync, writeFileSync } from 'node
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { inspect } from 'node:util';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import makeWASocket from '@whiskeysockets/baileys';
 import pino from 'pino';
@@ -83,4 +84,13 @@ it.skipIf(process.getuid?.() === 0)('reports login data it cannot save instead o
   chmodSync(dir, 0o755);
   saveCreds();
   await expect.poll(() => mode(join(dir, 'creds.json'))).toBe(0o600);
+});
+
+it('reports a damaged creds.json without quoting any of it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
+  writeFileSync(join(dir, 'creds.json'), 'c2VjcmV0');
+  const err = await start(dir).catch((e: unknown) => e);
+  expect(err).toMatchObject({ message: expect.stringContaining('npm run pair') });
+  // Everything a logger could print: message, stack, cause and other fields.
+  expect(inspect(err, { depth: null, showHidden: true })).not.toContain('c2V');
 });
