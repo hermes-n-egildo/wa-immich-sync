@@ -40,7 +40,8 @@ export interface IngestDeps {
   onCaptureFailed?: (info: { messageId: string; groupJid: string; error: string }) => void;
   /**
    * Remember a queued message so its progress can be shown as a reaction. Runs
-   * in the transaction that queues the media, so a crash cannot separate them.
+   * after the media row is committed: sharing its transaction would let a full
+   * disk (SQLITE_FULL rolls everything back) lose the media over a reaction.
    */
   trackReaction?: (messageId: string, key: WAMessageKey) => void;
 }
@@ -143,29 +144,16 @@ export function createIngest(deps: IngestDeps) {
           ),
       });
       try {
-        deps.outbox.enqueue(
-          {
-            messageId: item.messageId,
-            groupJid: item.groupJid,
-            albumName: albumNameFor(group),
-            filePath,
-            fileName: item.fileName,
-            mimeType: item.mimeType,
-            capturedAt: item.timestamp.getTime(),
-            createdAt: Date.now(),
-          },
-          () => {
-            // Reactions are cosmetic: failing to record one must not lose the media.
-            try {
-              deps.trackReaction?.(item.messageId, m.key);
-            } catch (err) {
-              deps.logger.warn(
-                { messageId: item.messageId, err: err instanceof Error ? err.message : String(err) },
-                'could not record the pending reaction',
-              );
-            }
-          },
-        );
+        deps.outbox.enqueue({
+          messageId: item.messageId,
+          groupJid: item.groupJid,
+          albumName: albumNameFor(group),
+          filePath,
+          fileName: item.fileName,
+          mimeType: item.mimeType,
+          capturedAt: item.timestamp.getTime(),
+          createdAt: Date.now(),
+        });
       } catch (err) {
         // The row never landed, so nothing will ever reference these bytes.
         // Drop them now rather than leaving an orphan for the startup sweep —
@@ -197,6 +185,15 @@ export function createIngest(deps: IngestDeps) {
         );
       }
       return 'error';
+    }
+
+    try {
+      deps.trackReaction?.(item.messageId, m.key);
+    } catch (err) {
+      deps.logger.warn(
+        { messageId: item.messageId, err: err instanceof Error ? err.message : String(err) },
+        'could not record the pending reaction',
+      );
     }
 
     return 'queued';

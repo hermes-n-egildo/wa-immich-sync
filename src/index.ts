@@ -18,11 +18,11 @@ import { DedupStore } from './sync/dedupStore.ts';
 import { OutboxStore } from './sync/outboxStore.ts';
 import { createIngest } from './sync/ingest.ts';
 import { startDrain } from './sync/drain.ts';
-import { createReactor, ReactionStore } from './sync/reactions.ts';
+import { startReactions } from './sync/reactions.ts';
 import { ensureOutboxDirWritable, sweepOrphans } from './sync/staging.ts';
 import { OldestAnchors, startBackfill } from './sync/backfill.ts';
 import { handleBackfillMessage } from './sync/backfillIngest.ts';
-import { resolveWhitelist } from './wa/groupResolver.ts';
+import { watchWhitelist } from './wa/whitelistWatch.ts';
 import { startWaClient } from './wa/client.ts';
 import { createGate } from './util/gate.ts';
 import { AlertStore } from './alert/alertStore.ts';
@@ -109,14 +109,11 @@ async function main(): Promise<void> {
     logger,
   });
 
-  const reactor =
-    config.reactionEmoji || config.storedReactionEmoji
-      ? createReactor({
-          store: new ReactionStore(db),
-          emojis: { captured: config.reactionEmoji, stored: config.storedReactionEmoji },
-          logger,
-        })
-      : undefined;
+  const reactor = startReactions(
+    db,
+    { captured: config.reactionEmoji, stored: config.storedReactionEmoji },
+    logger,
+  );
 
   const ingest = createIngest({
     config,
@@ -146,7 +143,7 @@ async function main(): Promise<void> {
     outbox,
     logger,
     ...drainSettings,
-    onSynced: reactor?.kick,
+    onSynced: reactor?.stored,
   });
   logger.info({ ...drainSettings, outboxDir, pending: outbox.depth() }, 'drain started');
   // Run a first pass immediately instead of waiting out the full
@@ -265,37 +262,36 @@ async function main(): Promise<void> {
       noteWaActivity();
       logger.info('ready — resolving groups');
 
-      try {
-        const groupsMap = await sock.groupFetchAllParticipating();
-        const groups = Object.values(groupsMap).map((g) => ({ id: g.id, subject: g.subject }));
+      await watchWhitelist({
+        sock,
+        entries: config.whitelist,
+        logger,
+        onResolved: (resolved, groups) => {
+          ingest.setGroups(resolved);
+          whitelistJids.clear();
+          for (const g of resolved) whitelistJids.add(g.jid);
+          if (resolved[0]) backfillDefaultAlbum = resolved[0].name;
+          logger.info(
+            { count: resolved.length, groups: resolved.map((g) => g.name) },
+            'whitelist resolved',
+          );
+          // Only here, so a failed lookup never reuses an older whitelist to
+          // post. Skipped if a newer connection took over in the meantime.
+          if (currentSock === sock) reactor?.connect(sock, whitelistJids);
 
-        // Whitelist (names or jids) → concrete groups.
-        const { resolved, warnings } = resolveWhitelist(groups, config.whitelist);
-        for (const w of warnings) logger.warn({ warning: w }, 'whitelist');
-        ingest.setGroups(resolved);
-        whitelistJids.clear();
-        for (const g of resolved) whitelistJids.add(g.jid);
-        if (resolved[0]) backfillDefaultAlbum = resolved[0].name;
-        logger.info(
-          { count: resolved.length, groups: resolved.map((g) => g.name) },
-          'whitelist resolved',
-        );
-
-        // Dedicated backfill group.
-        if (config.backfillGroupJid && !groups.some((g) => g.id === config.backfillGroupJid)) {
-          logger.warn({ jid: config.backfillGroupJid }, 'backfill group not among joined groups');
-        }
-      } catch (err) {
-        logger.warn({ err: (err as Error).message }, 'group resolution failed');
-      }
+          // Dedicated backfill group.
+          if (config.backfillGroupJid && !groups.some((g) => g.id === config.backfillGroupJid)) {
+            logger.warn({ jid: config.backfillGroupJid }, 'backfill group not among joined groups');
+          }
+        },
+        // Capture keeps its groups until the next connection, as before: a
+        // rename should stop us posting at once, but not cost anyone a photo.
+        onRenamed: (resolved) => reactor?.setGroups(sock, resolved.map((g) => g.jid)),
+      });
 
       // Open even if resolution failed — buffered messages then evaluate
       // against the previous (or empty) whitelist, same as before this gate.
       whitelistGate.open();
-
-      // Same whitelist as capture. Skipped if a newer connection took over while
-      // this one was still resolving its groups.
-      if (currentSock === sock) reactor?.connect(sock, whitelistJids);
 
       // Gap detection. Reports only — Phase 3 adds the catch-up traversal that
       // recovers the window. Runs after the whitelist is resolved so

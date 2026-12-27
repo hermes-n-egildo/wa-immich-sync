@@ -11,8 +11,9 @@ pushes every new image/video to Immich. Uploads are idempotent, so it is safe to
 > [!WARNING]
 > **Unofficial client.** Baileys logs in as a linked device; this is not an official WhatsApp
 > API and carries a small risk of the number being flagged. Use a number you control. The daemon
-> only reads media — with one exception: it posts a short text **summary reply** in the dedicated
-> backfill group after importing a zip.
+> only reads media — with two exceptions: it posts a short text **summary reply** in the dedicated
+> backfill group after importing a zip, and it can **react** to the photos and videos it copies,
+> which is off unless you set it ([Progress reactions](#progress-reactions)).
 
 ## Features
 
@@ -171,21 +172,23 @@ account:
 
 | Reaction | Meaning |
 |---|---|
-| `⏳` | Saved on this machine's disk and queued. It is **not** in Immich yet |
-| `✅` | Uploaded to Immich and filed in its album |
+| `⏳` | Captured: saved on this machine's disk and queued for upload |
+| `✅` | Uploaded to Immich, and filed in its album unless `ALBUM_MODE=none` |
 
 A reaction confirms a step, but a missing one does not prove a failure:
 
-- **No reaction:** the message was not captured, or WhatsApp has not accepted
-  the reaction yet.
+- **No reaction:** the message was not captured, the reaction could not be
+  recorded, or WhatsApp has not accepted it yet.
 - **Still `⏳`:** Immich is unreachable or refused the file, filing it in the
   album failed (the file itself may already be in Immich), or only the `✅` is
   late. `npm run status` shows what is still queued.
 
 Reactions are sent one at a time, so a large backlog is marked slowly. A failed
 one is retried, also after a restart, for up to 7 days after the file reached
-Immich. Reactions only go to groups that are currently whitelisted. Files that
-come from a chat export get none.
+Immich. Reactions only go to groups that are currently whitelisted: a group
+renamed so that it no longer matches gets none from that moment, although its
+media is still copied until the next reconnect. Files that come from a chat
+export get none.
 
 ## Backfill (older media)
 

@@ -125,6 +125,18 @@ describe('ImmichClient', () => {
     expect(JSON.parse(opts.body as string)).toEqual({ ids: ['asset-1'] });
   });
 
+  it.each([
+    ['is already there', [{ id: 'asset-1', success: false, error: 'duplicate' }], null],
+    ['is refused', [{ id: 'asset-1', success: false, error: 'no_permission' }], 'no_permission'],
+    ['is missing from the answer', [{ id: 'other', success: true }], 'no result'],
+  ])('addToAlbum reads the per-asset result of a 200 when the asset %s', async (_, body, failure) => {
+    const fetchImpl = vi.fn(async () => jsonRes(body));
+    const c = new ImmichClient({ baseUrl: 'http://immich', apiKey: 'k', fetchImpl: fetchImpl as never });
+    const added = c.addToAlbum('al-1', 'asset-1');
+    if (failure) await expect(added).rejects.toThrow(failure);
+    else await expect(added).resolves.toBeUndefined();
+  });
+
   it('ping GETs /api/server/ping and resolves on ok', async () => {
     const fetchImpl = vi.fn(async () => jsonRes({ res: 'pong' }));
     const c = new ImmichClient({ baseUrl: 'http://immich', apiKey: 'k', fetchImpl: fetchImpl as never });

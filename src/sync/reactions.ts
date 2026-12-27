@@ -39,18 +39,21 @@ interface DueReaction {
  *
  * Which stage a message is at is read from the `synced` and `outbox` tables, so
  * both stores must be constructed first on the same connection.
+ *
+ * `next_try_at` is NULL while there is nothing to send until the upload
+ * finishes. That keeps a long Immich outage cheap: the index skips those rows.
  */
 export class ReactionStore {
   constructor(private readonly db: Database.Database) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS reaction_queue (
-        message_id    TEXT PRIMARY KEY,
-        group_jid     TEXT NOT NULL,
-        key_json      TEXT NOT NULL,
-        captured_sent INTEGER NOT NULL DEFAULT 0,
-        attempts      INTEGER NOT NULL DEFAULT 0,
-        next_try_at   INTEGER NOT NULL DEFAULT 0
-      )
+        message_id  TEXT PRIMARY KEY,
+        group_jid   TEXT NOT NULL,
+        key_json    TEXT NOT NULL,
+        attempts    INTEGER NOT NULL DEFAULT 0,
+        next_try_at INTEGER DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS reaction_queue_due ON reaction_queue (group_jid, next_try_at);
     `);
   }
 
@@ -63,43 +66,57 @@ export class ReactionStore {
       .run(messageId, remoteJid, JSON.stringify({ remoteJid, id, fromMe, participant }));
   }
 
-  /** The next reaction to send in one of `groupJids`, oldest message first. */
+  /**
+   * The next reaction to send in one of `groupJids`, oldest message first.
+   * Rows found to have nothing to send are parked or removed on the way, so
+   * each is looked at once rather than on every call.
+   */
   next(now: number, groupJids: Iterable<string>, emojis: ReactionEmojis): DueReaction | null {
-    const row = this.db
-      .prepare(
-        `SELECT * FROM (
-           SELECT r.rowid AS seq, r.*,
-                  CASE WHEN s.message_id IS NOT NULL AND @stored THEN 'stored'
-                       WHEN r.captured_sent = 0 AND @captured THEN 'captured'
-                  END AS stage
-             FROM reaction_queue r LEFT JOIN synced s ON s.message_id = r.message_id
-            WHERE r.next_try_at <= @now
-              AND r.group_jid IN (SELECT value FROM json_each(@groups))
-         ) WHERE stage IS NOT NULL ORDER BY seq LIMIT 1`,
-      )
-      .get({
-        now,
-        groups: JSON.stringify([...groupJids]),
-        stored: emojis.stored ? 1 : 0,
-        captured: emojis.captured ? 1 : 0,
-      }) as
-      | { message_id: string; key_json: string; stage: ReactionStage; attempts: number }
-      | undefined;
-    return row
-      ? {
-          messageId: row.message_id,
-          key: JSON.parse(row.key_json) as WAMessageKey,
-          stage: row.stage,
-          attempts: row.attempts,
+    const oldestDue = this.db.prepare(
+      `SELECT r.rowid AS seq, r.message_id AS messageId, r.key_json AS keyJson, r.attempts,
+              EXISTS (SELECT 1 FROM synced s WHERE s.message_id = r.message_id) AS stored,
+              EXISTS (SELECT 1 FROM outbox o WHERE o.message_id = r.message_id) AS queued
+         FROM reaction_queue r
+        WHERE r.group_jid = ? AND r.next_try_at <= ?
+        ORDER BY r.next_try_at, r.rowid LIMIT 1`,
+    );
+    let first: (DueReaction & { seq: number }) | null = null;
+    for (const jid of groupJids) {
+      for (;;) {
+        const row = oldestDue.get(jid, now) as
+          | { seq: number; messageId: string; keyJson: string; attempts: number; stored: 0 | 1; queued: 0 | 1 }
+          | undefined;
+        if (!row) break;
+        const { seq, messageId, attempts } = row;
+        const stage: ReactionStage | null = row.stored ? 'stored' : row.queued ? 'captured' : null;
+        if (stage && emojis[stage]) {
+          if (!first || seq < first.seq) {
+            first = { seq, messageId, key: JSON.parse(row.keyJson) as WAMessageKey, stage, attempts };
+          }
+          break;
         }
-      : null;
+        if (stage === 'captured' && emojis.stored) this.awaitStored(messageId);
+        else this.remove(messageId);
+      }
+    }
+    return first;
   }
 
-  markCapturedSent(messageId: string): void {
+  /** Nothing more to send until the upload finishes, unless it already has. */
+  awaitStored(messageId: string): void {
     this.db
       .prepare(
-        'UPDATE reaction_queue SET captured_sent = 1, attempts = 0, next_try_at = 0 WHERE message_id = ?',
+        `UPDATE reaction_queue
+            SET attempts = 0,
+                next_try_at = CASE WHEN message_id IN (SELECT message_id FROM outbox) THEN NULL ELSE 0 END
+          WHERE message_id = ?`,
       )
+      .run(messageId);
+  }
+
+  markStored(messageId: string): void {
+    this.db
+      .prepare('UPDATE reaction_queue SET attempts = 0, next_try_at = 0 WHERE message_id = ?')
       .run(messageId);
   }
 
@@ -119,11 +136,13 @@ export class ReactionStore {
   }
 
   /**
-   * Forget messages that can no longer get a useful reaction: the drain gave up
-   * on them, or they were stored before `storedBefore` and WhatsApp has not
-   * accepted a reaction since. A message still waiting for Immich is kept.
+   * Scans the whole queue, so call it rarely. Forgets messages that can no
+   * longer get a useful reaction: the drain gave up on them, or they were stored
+   * before `storedBefore` and WhatsApp has not accepted a reaction since. Wakes
+   * any whose upload finished without markStored, as when the process died
+   * between the two.
    */
-  prune(storedBefore: number): void {
+  tidy(storedBefore: number): void {
     this.db
       .prepare(
         `DELETE FROM reaction_queue
@@ -131,6 +150,10 @@ export class ReactionStore {
             AND message_id NOT IN (SELECT message_id FROM synced WHERE created_at >= ?)`,
       )
       .run(storedBefore);
+    this.db.exec(
+      `UPDATE reaction_queue SET next_try_at = 0
+        WHERE next_try_at IS NULL AND message_id NOT IN (SELECT message_id FROM outbox)`,
+    );
   }
 }
 
@@ -140,8 +163,6 @@ export interface ReactorDeps {
   logger: ReactionLogger;
   /** How often to look for reactions whose retry time has come. */
   intervalMs?: number;
-  /** Must exceed Baileys' own 60 s query timeout, which normally ends a send. */
-  sendTimeoutMs?: number;
   /** How long to keep trying to react to a message already stored in Immich. */
   retentionMs?: number;
   /** Injectable clock (tests). */
@@ -150,102 +171,126 @@ export interface ReactorDeps {
 
 const RETRY_BASE_MS = 30_000;
 const RETRY_MAX_MS = 60 * 60_000;
+const TIDY_EVERY_MS = 60 * 60_000;
 
-/** A send that never settles would block every later reaction. */
-async function withTimeout(work: Promise<unknown>, ms: number): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    await Promise.race([
-      work,
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`timed out after ${ms} ms`)), ms);
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
+interface Link {
+  readonly sock: ReactionSock;
+  groupJids: ReadonlySet<string>;
+  /** A worker is using this connection. */
+  busy: boolean;
 }
 
 /**
  * Shows each message's progress as a WhatsApp reaction. WhatsApp keeps one
  * reaction per account and message, so `stored` replaces `captured`.
  *
- * One worker sends every reaction, one at a time, and waits for WhatsApp's
- * server to accept each before the next. That keeps the two stages in order and
- * keeps a large backlog from turning into a burst. Nothing here throws or
- * rejects: a missing reaction must not affect capture, upload or the process.
+ * One worker per connection sends every reaction, one at a time, and waits for
+ * WhatsApp's server to accept each before the next. That keeps the two stages in
+ * order and keeps a large backlog from turning into a burst.
+ *
+ * There is deliberately no timeout here. Baileys queues sends to a group behind
+ * each other and cannot cancel one, so giving up on a slow send and starting
+ * another would only pile them up. Baileys times out its own steps; if a send
+ * still never settles, reactions resume on the next connection.
+ *
+ * Except for `track`, nothing here throws or rejects: a missing reaction must
+ * not affect capture, upload or the process.
  */
 export function createReactor(deps: ReactorDeps) {
   const now = deps.now ?? Date.now;
-  let link: { sock: ReactionSock; groupJids: ReadonlySet<string> } | null = null;
-  let running = false;
+  let link: Link | null = null;
+  let scheduled = false;
   let stopped = false;
+  let tidiedAt = 0;
 
   const warn = (err: unknown, message: string, extra: object = {}): void =>
     deps.logger.warn({ ...extra, err: err instanceof Error ? err.message : String(err) }, message);
 
-  async function run(): Promise<void> {
-    if (running) return;
-    running = true;
+  function attempt(work: () => void, failure: string): void {
     try {
-      deps.store.prune(now() - (deps.retentionMs ?? 7 * 24 * 60 * 60_000));
-      // Re-read the link per message: it can drop or be replaced mid-pass.
-      while (!stopped && link?.sock.ws.isOpen) {
-        const due = deps.store.next(now(), link.groupJids, deps.emojis);
+      work();
+    } catch (err) {
+      warn(err, failure);
+    }
+  }
+
+  async function run(): Promise<void> {
+    const mine = link;
+    if (!mine || mine.busy) return;
+    mine.busy = true;
+    try {
+      // Checked again per message: the connection can drop or be replaced mid-pass.
+      while (!stopped && link === mine && mine.sock.ws.isOpen) {
+        const due = deps.store.next(now(), mine.groupJids, deps.emojis);
         if (!due) return;
-        await send(link.sock, due);
+        await send(mine, due);
       }
     } catch (err) {
       warn(err, 'reaction pass failed');
     } finally {
-      running = false;
+      mine.busy = false;
     }
   }
 
-  async function send(sock: ReactionSock, { messageId, key, stage, attempts }: DueReaction): Promise<void> {
+  async function send(on: Link, { messageId, key, stage, attempts }: DueReaction): Promise<void> {
     try {
       // relayMessage, not sendMessage: only this one can wait for the server's
       // answer. sendMessage resolves once the bytes are written to the socket.
-      await withTimeout(
-        sock.relayMessage(
-          key.remoteJid!,
-          { reactionMessage: { key, text: deps.emojis[stage]!, senderTimestampMs: now() } },
-          AWAIT_SERVER_ACK,
-        ),
-        deps.sendTimeoutMs ?? 90_000,
+      await on.sock.relayMessage(
+        key.remoteJid!,
+        { reactionMessage: { key, text: deps.emojis[stage]!, senderTimestampMs: now() } },
+        AWAIT_SERVER_ACK,
       );
     } catch (err) {
+      warn(err, 'reaction failed, will retry', { messageId, stage, attempts: attempts + 1 });
+      // A newer connection has already taken this message over.
+      if (link !== on) return;
       const retryInMs = backoffDelayMs(attempts, {
         baseMs: RETRY_BASE_MS,
         maxMs: RETRY_MAX_MS,
         jitterRatio: 0.2,
       });
-      // A send cut off by a reconnect is due again at once on the new link.
-      deps.store.defer(messageId, link?.sock === sock ? now() + retryInMs : 0);
-      warn(err, 'reaction failed, will retry', { messageId, stage, attempts: attempts + 1 });
+      deps.store.defer(messageId, now() + retryInMs);
       return;
     }
-    if (stage === 'captured' && deps.emojis.stored) deps.store.markCapturedSent(messageId);
+    if (stage === 'captured' && deps.emojis.stored) deps.store.awaitStored(messageId);
     else deps.store.remove(messageId);
     deps.logger.info({ messageId, stage }, 'reaction sent');
   }
 
-  /**
-   * Look for work soon. Deferred, so a caller inside a database transaction has
-   * committed before the worker reads.
-   */
+  /** Look for work soon. Calls made before the worker gets its turn count as one. */
   function kick(): void {
-    if (!stopped) setImmediate(() => void run());
+    if (stopped || scheduled) return;
+    scheduled = true;
+    setImmediate(() => {
+      scheduled = false;
+      void run();
+    });
   }
 
-  const timer = setInterval(kick, deps.intervalMs ?? 30_000);
+  function tidy(): void {
+    tidiedAt = now();
+    attempt(
+      () => deps.store.tidy(tidiedAt - (deps.retentionMs ?? 7 * 24 * 60 * 60_000)),
+      'reaction queue cleanup failed',
+    );
+  }
+
+  const timer = setInterval(() => {
+    if (now() - tidiedAt >= TIDY_EVERY_MS) tidy();
+    kick();
+  }, deps.intervalMs ?? 30_000);
   timer.unref();
 
   return {
-    kick,
-    /** Remember a captured message. May throw; call it in the transaction that queues the media. */
+    /** Remember a captured message. May throw; call it only once the media is safely queued. */
     track(messageId: string, key: WAMessageKey): void {
       deps.store.add(messageId, key);
+      kick();
+    },
+    /** The message is now in Immich. */
+    stored(messageId: string): void {
+      attempt(() => deps.store.markStored(messageId), 'could not record the finished upload for its reaction');
       kick();
     },
     /**
@@ -254,12 +299,15 @@ export function createReactor(deps: ReactorDeps) {
      * the whitelist gets none, even for media captured before.
      */
     connect(sock: ReactionSock, groupJids: Iterable<string>): void {
-      link = { sock, groupJids: new Set(groupJids) };
-      try {
-        deps.store.resetBackoff();
-      } catch (err) {
-        warn(err, 'reaction backoff reset failed');
-      }
+      link = { sock, groupJids: new Set(groupJids), busy: false };
+      attempt(() => deps.store.resetBackoff(), 'reaction backoff reset failed');
+      tidy();
+      kick();
+    },
+    /** The whitelist of the connection in use changed, as after a group rename. */
+    setGroups(sock: ReactionSock, groupJids: Iterable<string>): void {
+      if (link?.sock !== sock) return;
+      link.groupJids = new Set(groupJids);
       kick();
     },
     stop(): void {
@@ -267,4 +315,19 @@ export function createReactor(deps: ReactorDeps) {
       clearInterval(timer);
     },
   };
+}
+
+/** Reactions are optional: when they cannot start, capture and upload still must. */
+export function startReactions(
+  db: Database.Database,
+  emojis: ReactionEmojis,
+  logger: ReactionLogger,
+): ReturnType<typeof createReactor> | undefined {
+  if (!emojis.captured && !emojis.stored) return undefined;
+  try {
+    return createReactor({ store: new ReactionStore(db), emojis, logger });
+  } catch (err) {
+    logger.warn({ err: err instanceof Error ? err.message : String(err) }, 'reactions are off: could not start them');
+    return undefined;
+  }
 }

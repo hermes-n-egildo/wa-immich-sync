@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -7,6 +7,7 @@ import { openDb } from '../src/sync/db.ts';
 import { DedupStore } from '../src/sync/dedupStore.ts';
 import { OutboxStore } from '../src/sync/outboxStore.ts';
 import { createIngest } from '../src/sync/ingest.ts';
+import { ReactionStore } from '../src/sync/reactions.ts';
 import type { AppConfig, MediaItem } from '../src/types.ts';
 
 vi.mock('../src/sync/staging.ts', async (importOriginal) => {
@@ -183,24 +184,32 @@ describe('ingest', () => {
     expect(outbox.due(Date.now(), 10)[0]!.albumName).toBe('WhatsApp');
   });
 
-  it('records the pending reaction in the transaction that queues the media', async () => {
-    const { ing, db, sock, trackReaction } = setup();
-    let inTransaction = false;
-    trackReaction.mockImplementation(() => {
-      inTransaction = db.inTransaction;
-    });
+  it('hands a queued message over for its reaction', async () => {
+    const { ing, sock, trackReaction } = setup();
     expect(await ing.ingest(sock as never, msg())).toBe('queued');
-    expect(inTransaction).toBe(true);
     expect(trackReaction).toHaveBeenCalledExactlyOnceWith('g@g.us:A1', { remoteJid: 'g@g.us', id: 'A1' });
   });
 
   it('still queues the media when the reaction cannot be recorded', async () => {
-    const { ing, outbox, sock, trackReaction } = setup();
-    trackReaction.mockImplementation(() => {
-      throw new Error('no such table');
+    const { ing, db, outbox, sock, trackReaction } = setup();
+    const reactions = new ReactionStore(db);
+    let error: unknown;
+    // A really full database: SQLite then rolls back the open transaction, not
+    // just the failed statement.
+    trackReaction.mockImplementation((id: string, key: object) => {
+      db.pragma(`max_page_count = ${db.pragma('page_count', { simple: true })}`);
+      try {
+        reactions.add(id, { ...key, participant: 'x'.repeat(1_000_000) });
+      } catch (err) {
+        error = err;
+        throw err;
+      }
     });
     expect(await ing.ingest(sock as never, msg())).toBe('queued');
-    expect(outbox.has('g@g.us:A1')).toBe(true);
+    expect(error).toMatchObject({ code: 'SQLITE_FULL' });
+    const row = outbox.due(Date.now(), 10)[0]!;
+    expect(row.messageId).toBe('g@g.us:A1');
+    expect(existsSync(row.filePath)).toBe(true);
   });
 
   it('reports error and queues nothing when staging fails', async () => {

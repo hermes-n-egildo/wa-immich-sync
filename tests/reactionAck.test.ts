@@ -1,9 +1,8 @@
-import { createHash } from 'node:crypto';
-import { createServer } from 'node:http';
 import { afterEach, expect, it } from 'vitest';
 import makeWASocket, { initAuthCreds, type WASocket } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { AWAIT_SERVER_ACK } from '../src/sync/reactions.ts';
+import { silentWaServer } from './helpers/silentWaServer.ts';
 
 /**
  * `awaitServerAck` is missing from Baileys' types, so nothing but this test
@@ -18,30 +17,14 @@ afterEach(() => {
   for (const fn of cleanups.splice(0).reverse()) fn();
 });
 
-/** Accepts the WebSocket upgrade, then never answers. */
-async function silentServer(): Promise<string> {
-  const server = createServer();
-  server.on('upgrade', (req, socket) => {
-    socket.on('error', () => {});
-    cleanups.push(() => socket.destroy());
-    const accept = createHash('sha1')
-      .update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
-      .digest('base64');
-    socket.write(
-      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
-    );
-  });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  cleanups.push(() => server.close());
-  return `ws://127.0.0.1:${(server.address() as { port: number }).port}`;
-}
-
 async function connect(): Promise<WASocket> {
   const store = new Map<string, unknown>();
+  const server = await silentWaServer();
+  cleanups.push(server.close);
   const creds = initAuthCreds();
   creds.me = ME;
   const sock = makeWASocket({
-    waWebSocketUrl: await silentServer(),
+    waWebSocketUrl: server.url,
     auth: {
       creds,
       keys: {

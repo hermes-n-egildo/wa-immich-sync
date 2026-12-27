@@ -49,6 +49,8 @@ function fakeSock(groups: Array<{ id: string; subject: string }>) {
     groupMetadata: vi.fn(async (jid: string) => ({ id: jid, subject: BACKFILL_NAME })),
     sendMessage: vi.fn(async () => undefined),
     updateMediaMessage: vi.fn(),
+    ev: { on: vi.fn() },
+    ws: { isOpen: true },
   };
 }
 

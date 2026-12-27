@@ -9,7 +9,7 @@ import { DedupStore } from '../src/sync/dedupStore.ts';
 import { startDrain } from '../src/sync/drain.ts';
 import { createIngest } from '../src/sync/ingest.ts';
 import { OutboxStore } from '../src/sync/outboxStore.ts';
-import { AWAIT_SERVER_ACK, createReactor, ReactionStore, type ReactorDeps } from '../src/sync/reactions.ts';
+import { AWAIT_SERVER_ACK, createReactor, ReactionStore, startReactions, type ReactorDeps } from '../src/sync/reactions.ts';
 
 const G = 'g@g.us';
 const DAY = 24 * 60 * 60_000;
@@ -43,27 +43,27 @@ function setup(deps: Partial<ReactorDeps> = {}, db: Database.Database = openDb('
     emojis: { captured: '⏳', stored: '✅' },
     logger,
     now: () => clock.at,
+    intervalMs: 5,
     ...deps,
   });
   stops.push(reactor.stop);
-  const capture = (id = 'A1', jid = G) =>
-    outbox.enqueue(
-      {
-        messageId: `${jid}:${id}`,
-        groupJid: jid,
-        albumName: '',
-        filePath: '/nowhere',
-        fileName: 'a.jpg',
-        mimeType: 'image/jpeg',
-        capturedAt: 1,
-        createdAt: 1,
-      },
-      () => reactor.track(`${jid}:${id}`, key(id, jid)),
-    );
+  const capture = (id = 'A1', jid = G) => {
+    outbox.enqueue({
+      messageId: `${jid}:${id}`,
+      groupJid: jid,
+      albumName: '',
+      filePath: '/nowhere',
+      fileName: 'a.jpg',
+      mimeType: 'image/jpeg',
+      capturedAt: 1,
+      createdAt: 1,
+    });
+    reactor.track(`${jid}:${id}`, key(id, jid));
+  };
   const sync = (id = 'A1') => {
     const row = outbox.due(Date.now(), 100).find((r) => r.messageId === `${G}:${id}`)!;
     outbox.markSyncedAndRemove(row, 'asset', 'created');
-    reactor.kick();
+    reactor.stored(row.messageId);
   };
   const owed = () =>
     (db.prepare('SELECT message_id FROM reaction_queue').all() as { message_id: string }[]).map(
@@ -95,7 +95,7 @@ describe('progress reactions', () => {
       maxBackoffMs: 1000,
       now: () => at,
       autoStart: false,
-      onSynced: s.reactor.kick,
+      onSynced: s.reactor.stored,
     });
     const ingest = createIngest({
       config: { whitelist: ['Daycare'], mediaTypes: ['image'], backfill: false, albumMode: 'per-group' },
@@ -167,7 +167,7 @@ describe('progress reactions', () => {
       baseBackoffMs: 1,
       maxBackoffMs: 1,
       autoStart: false,
-      onSynced: s.reactor.kick,
+      onSynced: s.reactor.stored,
     });
     const tick = drain.tick();
     await expect.poll(() => wa.sent()).toEqual(['A1⏳', 'A2⏳', 'A1✅']);
@@ -241,12 +241,10 @@ describe('progress reactions', () => {
     await settle();
     expect(wa.sent()).toEqual(['BAD⏳', 'GOOD⏳']);
 
-    s.reactor.kick();
     await settle();
     expect(wa.sent()).toHaveLength(2);
 
     s.clock.at += 60_000;
-    s.reactor.kick();
     await settle();
     expect(wa.sent()).toEqual(['BAD⏳', 'GOOD⏳', 'BAD⏳']);
   });
@@ -270,17 +268,45 @@ describe('progress reactions', () => {
     expect(wa.sent()).toEqual(['A1⏳']);
   });
 
-  it('recovers from a send that never completes', async () => {
-    const s = setup({ sendTimeoutMs: 5 });
+  it('starts nothing else on a connection while a send on it is outstanding', async () => {
+    const s = setup();
     const wa = fakeSock();
-    wa.relayMessage.mockReturnValueOnce(new Promise(() => {}));
-    s.capture();
+    let accept!: () => void;
+    wa.relayMessage.mockReturnValueOnce(new Promise<void>((resolve) => (accept = resolve)));
+    s.capture('A1');
+    s.capture('A2');
     s.reactor.connect(wa.sock, [G]);
     await settle();
-    s.clock.at += 60_000;
-    s.reactor.kick();
+    s.clock.at += DAY;
     await settle();
-    expect(wa.sent()).toEqual(['A1⏳', 'A1⏳']);
+    expect(wa.sent()).toEqual(['A1⏳']);
+
+    s.reactor.stop();
+    accept();
+    await settle();
+    expect(wa.sent()).toEqual(['A1⏳']);
+  });
+
+  it('moves on to a new connection when a send on the old one never settles', async () => {
+    const s = setup();
+    const old = fakeSock();
+    let fail!: (err: Error) => void;
+    old.relayMessage.mockReturnValueOnce(new Promise((_, reject) => (fail = reject)));
+    s.capture('A1');
+    s.capture('A2');
+    s.reactor.connect(old.sock, [G]);
+    await settle();
+    const wa = fakeSock();
+    s.reactor.connect(wa.sock, [G]);
+    await settle();
+    expect(wa.sent()).toEqual(['A1⏳', 'A2⏳']);
+
+    // The late failure must not make the new connection send anything again.
+    fail(new Error('Connection Closed'));
+    s.clock.at += DAY;
+    await settle();
+    expect(wa.sent()).toHaveLength(2);
+    expect(old.sent()).toEqual(['A1⏳']);
   });
 
   it('finishes after the process stops and the database file is reopened', async () => {
@@ -304,21 +330,62 @@ describe('progress reactions', () => {
     after.db.close();
   });
 
-  it('leaves neither the media row nor the reaction when the commit is interrupted', () => {
-    const file = join(mkdtempSync(join(tmpdir(), 'reactions-test-')), 'synced.db');
-    const s = setup({}, openDb(file));
-    s.db.exec('BEGIN');
+  it('sends stored for an upload recorded just before a crash', async () => {
+    const s = setup();
+    const wa = fakeSock();
+    s.reactor.connect(wa.sock, [G]);
     s.capture();
-    expect(s.owed()).toEqual(['A1']);
-    s.db.close(); // no COMMIT, as in a crash
+    await settle();
+    s.outbox.markSyncedAndRemove(s.outbox.due(Date.now(), 1)[0]!, 'asset', 'created');
+    s.reactor.connect(wa.sock, [G]);
+    await settle();
+    expect(wa.sent()).toEqual(['A1⏳', 'A1✅']);
+  });
 
-    const after = setup({}, openDb(file));
-    expect(after.owed()).toEqual([]);
-    expect(after.outbox.depth()).toBe(0);
-    after.capture();
-    expect(after.owed()).toEqual(['A1']);
-    expect(after.outbox.depth()).toBe(1);
-    after.db.close();
+  it.each(['stored', 'dropped'])('never shows captured for a message already %s', async (how) => {
+    const s = setup({ emojis: { captured: '⏳' } });
+    const wa = fakeSock();
+    s.reactor.connect(wa.sock, [G]);
+    // After connect, so that only the choice of the next reaction can catch it.
+    s.capture();
+    if (how === 'stored') s.sync();
+    else s.outbox.remove(`${G}:A1`);
+    await settle();
+    expect(wa.sent()).toEqual([]);
+    expect(s.owed()).toEqual([]);
+  });
+
+  it('stops at once in a group that leaves the whitelist', async () => {
+    const s = setup();
+    const wa = fakeSock();
+    s.reactor.connect(wa.sock, [G]);
+    s.reactor.setGroups(fakeSock().sock, ['other@g.us']); // a replaced connection has no say
+    s.capture('A1');
+    await settle();
+    s.reactor.setGroups(wa.sock, []);
+    s.capture('A2');
+    await settle();
+    expect(wa.sent()).toEqual(['A1⏳']);
+  });
+
+  it('checks once for a burst of captures, and never rereads what waits for Immich', async () => {
+    const s = setup({ intervalMs: DAY });
+    const wa = fakeSock();
+    const next = vi.spyOn(s.store, 'next');
+    const tidy = vi.spyOn(s.store, 'tidy');
+    s.reactor.connect(wa.sock, [G]);
+    await settle();
+    tidy.mockClear();
+    for (let i = 0; i < 50; i++) s.capture(`A${i}`);
+    await settle();
+    expect(wa.sent()).toHaveLength(50);
+    expect(s.db.prepare('SELECT COUNT(*) AS n FROM reaction_queue WHERE next_try_at IS NULL').get()).toEqual({ n: 50 });
+
+    next.mockClear();
+    for (let i = 0; i < 50; i++) s.reactor.stored('unknown');
+    await settle();
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(tidy).not.toHaveBeenCalled();
   });
 
   it('forgets dropped and long-stored messages, but not ones still waiting for Immich', () => {
@@ -328,7 +395,7 @@ describe('progress reactions', () => {
     s.sync('RECENT');
     s.sync('OLD');
     s.db.prepare('UPDATE synced SET created_at = ? WHERE message_id = ?').run(s.clock.at - 8 * DAY, `${G}:OLD`);
-    s.store.prune(s.clock.at - 7 * DAY);
+    s.store.tidy(s.clock.at - 7 * DAY);
     expect(s.owed()).toEqual(['QUEUED', 'RECENT']);
   });
 
@@ -338,5 +405,16 @@ describe('progress reactions', () => {
     expect(() => s.reactor.connect(fakeSock().sock, [G])).not.toThrow();
     await settle();
     expect(s.logger.warn).toHaveBeenCalledWith(expect.anything(), 'reaction pass failed');
+    expect(() => s.reactor.stored('A1')).not.toThrow();
+  });
+
+  it('turns itself off, without throwing, when its table cannot be created', () => {
+    const logger = { info: vi.fn(), warn: vi.fn() };
+    const db = openDb(':memory:');
+    db.pragma('query_only = ON');
+    expect(startReactions(db, { captured: '⏳' }, logger)).toBeUndefined();
+    expect(logger.warn).toHaveBeenCalledOnce();
+    expect(startReactions(db, {}, logger)).toBeUndefined();
+    expect(logger.warn).toHaveBeenCalledOnce();
   });
 });
