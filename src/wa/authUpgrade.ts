@@ -129,7 +129,10 @@ export async function recoverCreds(authDir: string): Promise<boolean> {
     readJson(other).catch((err: unknown) => {
       failure ??= err;
     });
-  const unfinished = isPaired(await readOther(`${path}.tmp`));
+  const newest = await readOther(`${path}.tmp`);
+  // Ones not paired yet are only of use if this was the very first save.
+  const firstSave = !existsSync(path) && !existsSync(`${path}.bak`) && isCreds(newest);
+  const unfinished = isPaired(newest) || firstSave;
   if (isPaired(current) && !unfinished) return false;
   const backup = unfinished ? undefined : await readOther(`${path}.bak`);
   const paired = unfinished || isPaired(backup);
@@ -140,6 +143,24 @@ export async function recoverCreds(authDir: string): Promise<boolean> {
   // Without a creds.json, Baileys uses the backup itself.
   if (unfinished) await rename(`${path}.tmp`, path);
   return !isPaired(current);
+}
+
+/**
+ * Before Baileys replaces these files: set damaged ones aside. It makes the current
+ * file the backup without looking at it, and that can be the only good copy, which it
+ * was using until now. Returns the names. No other save may be in progress.
+ */
+export async function protectBackups(authDir: string, files: string[]): Promise<string[]> {
+  const damaged: string[] = [];
+  for (const file of files) {
+    const path = join(authDir, file);
+    if (!existsSync(path)) continue;
+    const content = await readJson(path).catch(unlessForbidden);
+    if (file === 'creds.json' ? isCreds(content) : isKeyData(file, content)) continue;
+    await rename(path, `${path}.damaged`);
+    damaged.push(file);
+  }
+  return damaged;
 }
 
 /**
@@ -197,8 +218,9 @@ async function syncDir(dir: string): Promise<void> {
   const handle = await open(dir);
   try {
     await handle.sync();
-  } catch {
-    // Not supported on every mount.
+  } catch (err) {
+    // Not supported on every mount. Any other error means they may not be saved.
+    if (!['EBADF', 'EINVAL', 'ENOSYS', 'ENOTSUP'].includes((err as NodeJS.ErrnoException).code ?? '')) throw err;
   } finally {
     await handle.close();
   }

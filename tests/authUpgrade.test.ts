@@ -364,6 +364,26 @@ describe('prepareAuthDir', () => {
     expect(seen).toEqual([[fixture.lid.fileName, LID_COPY].sort()]);
   });
 
+  it.each([
+    { code: 'EIO', fails: true },
+    { code: 'ENOSPC', fails: true },
+    { code: 'EINVAL', fails: false }, // what a mount without support for it answers
+  ])('treats $code when making the copied keys durable as a failure: $fails', async ({ code, fails }) => {
+    const dir = authDir({ [fixture.lid.fileName]: fixture.lid.content });
+    const handle = await open(dir);
+    const proto = Object.getPrototypeOf(handle) as FileHandle;
+    await handle.close();
+    const sync = vi.spyOn(proto, 'sync').mockImplementation(async function (this: FileHandle) {
+      if ((await this.stat()).isDirectory()) throw Object.assign(new Error(code), { code });
+    });
+    cleanups.push(() => sync.mockRestore());
+    if (fails) await expect(prepareAuthDir(dir)).rejects.toMatchObject({ code });
+    else await prepareAuthDir(dir);
+    expect(existsSync(join(dir, UPGRADE_MARKER))).toBe(!fails);
+    sync.mockRestore();
+    expect(await prepareAuthDir(dir)).toMatchObject({ upgraded: fails });
+  });
+
   // Root ignores directory permissions.
   it.skipIf(process.getuid?.() === 0)('fails when nothing can be saved, also after the upgrade', async () => {
     const dir = authDir();
