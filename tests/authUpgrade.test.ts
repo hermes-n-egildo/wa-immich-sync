@@ -139,7 +139,7 @@ describe('received group keys', () => {
   });
 
   it('sets aside files damaged after the upgrade too', async () => {
-    const dir = authDir({ [UPGRADE_MARKER]: '', 'session-1.0.json': '', 'session-2.0.json': '{}' });
+    const dir = authDir({ [UPGRADE_MARKER]: '', 'session-1.0.json': '', 'session-2.0.json': '{"_sessions":{},"version":"v1"}' });
     expect(await prepareAuthDir(dir)).toEqual({ upgraded: false, damaged: ['session-1.0.json'] });
     expect(readdirSync(dir).sort()).toEqual([UPGRADE_MARKER, 'session-1.0.json.damaged', 'session-2.0.json']);
   });
@@ -148,6 +148,7 @@ describe('received group keys', () => {
     { type: 'pre-key', damaged: 'null', good: Curve.generateKeyPair() },
     { type: 'pre-key', damaged: '{}', good: Curve.generateKeyPair() },
     { type: 'session', damaged: 'null', good: Buffer.from('session') },
+    { type: 'session', damaged: '{}', good: Buffer.from('session') },
     { type: 'session', damaged: '1', good: Buffer.from('session') },
     { type: 'lid-mapping', damaged: '{}', good: '900000000002' },
   ])('uses and keeps the good backup of a $type that is $damaged', async ({ type, damaged, good }) => {
@@ -277,7 +278,7 @@ describe('prepareAuthDir', () => {
   });
 
   it('touches nothing else, and accepts a directory that does not exist yet', async () => {
-    const files = { 'creds.json': '{}', 'session-1.0.json': '{}' };
+    const files = { 'creds.json': '{}', 'session-1.0.json': '{"_sessions":{}}' };
     const dir = authDir(files);
     await prepareAuthDir(dir);
     expect(readdirSync(dir).sort()).toEqual([UPGRADE_MARKER, ...Object.keys(files)].sort());

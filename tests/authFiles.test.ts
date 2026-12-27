@@ -17,6 +17,7 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { openDb } from '../src/sync/db.ts';
+import { writeHeartbeat } from '../src/health/heartbeat.ts';
 import { ensureOutboxDirWritable } from '../src/sync/staging.ts';
 import { startWaClient, type WaClientOptions } from '../src/wa/client.ts';
 import { setDefaultAcl } from './helpers/defaultAcl.ts';
@@ -140,6 +141,8 @@ const INCOMPLETE = [
   incompleteCreds('noiseKey', { public: Buffer.alloc(32), private: Buffer.alloc(0) }),
   incompleteCreds('signedPreKey', { ...initAuthCreds().signedPreKey, signature: Buffer.alloc(63) }),
   incompleteCreds('registrationId', undefined),
+  incompleteCreds('nextPreKeyId', undefined),
+  incompleteCreds('firstUnuploadedPreKeyId', undefined),
   ...[{}, { id: 'x' }, { id: 'x:2@s.whatsapp.net' }, { id: '@s.whatsapp.net' }, { id: '15550000001@s.whatsapp.net' }].map((me) => pairedCreds({ me })),
 ];
 
@@ -232,6 +235,28 @@ it.each([
   expect(vi.mocked(makeWASocket).mock.lastCall![0].auth.creds).toMatchObject(pick(saved));
 });
 
+it.each([{ current: 'null' }, { current: validCreds() }, { current: undefined }])(
+  'uses a paired backup when an interrupted save cannot be read ($current)',
+  async ({ current }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
+    const saved = pairedCreds();
+    if (current) writeFileSync(join(dir, 'creds.json'), current);
+    writeFileSync(join(dir, 'creds.json.bak'), saved);
+    mkdirSync(join(dir, 'creds.json.tmp'));
+    await start(dir);
+    expect(vi.mocked(makeWASocket).mock.lastCall![0].auth.creds).toMatchObject(pick(saved));
+  },
+);
+
+it('stops when the copy it cannot read may be the only paired one', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
+  writeFileSync(join(dir, 'creds.json'), 'null');
+  writeFileSync(join(dir, 'creds.json.bak'), validCreds());
+  mkdirSync(join(dir, 'creds.json.tmp'));
+  await expect(start(dir)).rejects.toThrow(/^cannot read .* \(EISDIR\)/);
+  expect(readFileSync(join(dir, 'creds.json'), 'utf8')).toBe('null');
+});
+
 it('does not start over as a new device when the only copy of the credentials cannot be read', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
   mkdirSync(join(dir, 'creds.json.tmp'));
@@ -248,7 +273,10 @@ it('keeps files private where a default ACL overrides the umask', async ({ skip 
   await start(join(parent, 'auth'));
   await ensureOutboxDirWritable(join(parent, 'outbox'), []);
   openDb(join(parent, 'synced.db')).exec('CREATE TABLE t (x)').close();
-  expect(['auth', 'outbox', 'synced.db'].map((name) => mode(join(parent, name)))).toEqual([0o700, 0o700, 0o600]);
+  await writeHeartbeat(join(parent, 'health.json'), { daemon: 1, wa: null });
+  expect(['auth', 'outbox', 'synced.db', 'health.json'].map((name) => mode(join(parent, name)))).toEqual([
+    0o700, 0o700, 0o600, 0o600,
+  ]);
 });
 
 it('reports a key damaged while running without quoting any of it, and recovers on restart', async () => {

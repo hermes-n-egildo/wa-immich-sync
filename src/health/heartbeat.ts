@@ -26,7 +26,7 @@ export interface Heartbeat {
 export async function writeHeartbeat(path: string, beat: Heartbeat): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
   const tmpPath = `${path}.tmp`;
-  await writeFile(tmpPath, JSON.stringify(beat));
+  await writeFile(tmpPath, JSON.stringify(beat), { mode: 0o600 });
   await rename(tmpPath, path);
 }
 

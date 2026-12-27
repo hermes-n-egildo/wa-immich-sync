@@ -121,18 +121,19 @@ export async function recoverCreds(authDir: string): Promise<boolean> {
   const path = join(authDir, 'creds.json');
   const current = await readJson(path);
   if (isPaired(current)) return false;
-  // Usable credentials do not depend on whether the others can be read.
+  let failure: unknown;
   const readOther = (other: string): Promise<unknown> =>
     readJson(other).catch((err: unknown) => {
-      if (!isCreds(current)) throw err;
+      failure ??= err;
     });
   const unfinished = isPaired(await readOther(`${path}.tmp`));
-  if (!unfinished) {
-    const backup = await readOther(`${path}.bak`);
-    // Without a creds.json, Baileys uses the backup itself.
-    if (!existsSync(path) || !(isPaired(backup) || (isCreds(backup) && !isCreds(current)))) return false;
-  }
+  const backup = unfinished ? undefined : await readOther(`${path}.bak`);
+  const paired = unfinished || isPaired(backup);
+  // A copy that cannot be read matters only if it may be the one that is needed.
+  if (failure && !paired && !isCreds(current)) throw failure;
+  if (!paired && (isCreds(current) || !isCreds(backup))) return false;
   if (existsSync(path)) await rename(path, `${path}.damaged`);
+  // Without a creds.json, Baileys uses the backup itself.
   if (unfinished) await rename(`${path}.tmp`, path);
   return true;
 }
@@ -185,14 +186,13 @@ async function publish(path: string, content: string): Promise<void> {
 /** Whether these have the parts of the credentials that Baileys cannot connect without. */
 function isCreds(value: unknown): boolean {
   const creds = (value ?? {}) as Partial<AuthenticationCreds>;
-  const { noiseKey, signedIdentityKey, signedPreKey, registrationId, me } = creds;
+  const { noiseKey, signedIdentityKey, signedPreKey, registrationId, nextPreKeyId, firstUnuploadedPreKeyId, me } = creds;
   return (
     [noiseKey, signedIdentityKey, signedPreKey?.keyPair].every(isKeyPair) &&
     // Absent until paired; after that it is what Baileys logs in with.
     (!me || isDevice(me.id)) &&
     isBytes(signedPreKey?.signature, 64) &&
-    Number.isInteger(signedPreKey?.keyId) &&
-    Number.isInteger(registrationId)
+    [signedPreKey?.keyId, registrationId, nextPreKeyId, firstUnuploadedPreKeyId].every(Number.isInteger)
   );
 }
 
@@ -215,7 +215,9 @@ function isDevice(jid: unknown): boolean {
 function isKeyData(name: string, content: unknown): boolean {
   if (name.startsWith('pre-key-')) return isKeyPair(content);
   if (name.startsWith('lid-mapping-')) return typeof content === 'string' && content !== '';
-  return typeof content === 'object' && content !== null;
+  if (typeof content !== 'object' || content === null) return false;
+  // Bytes in 7.x, an object in 6.x. Baileys can end the process over anything else.
+  return !name.startsWith('session-') || content instanceof Uint8Array || '_sessions' in content;
 }
 
 function isKeyPair(value: unknown): boolean {
