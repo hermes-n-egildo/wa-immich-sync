@@ -4,8 +4,8 @@ import Database from 'better-sqlite3';
 import { databaseFiles, makePrivate } from '../util/access.ts';
 
 /**
- * Open the sqlite database used by both the dedup store and the outbox.
- * They must share one connection: moving a row from `outbox` to `synced` is a
+ * Open a sqlite database: the login data, or the one used by both the dedup store
+ * and the outbox. Those two must share one connection: moving a row from `outbox` to `synced` is a
  * single transaction, and sqlite transactions do not span connections.
  */
 export function openDb(path: string): Database.Database {

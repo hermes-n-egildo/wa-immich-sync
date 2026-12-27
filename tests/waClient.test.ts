@@ -26,14 +26,12 @@ vi.mock('@whiskeysockets/baileys', () => ({
   DisconnectReason: { loggedOut: 401 },
   proto: { HistorySync: { HistorySyncType: { FULL: 2, RECENT: 3 } } },
   fetchLatestBaileysVersion: vi.fn(async () => ({ version: [2, 3000, 0] })),
-  useMultiFileAuthState: vi.fn(async () => ({ state: {}, saveCreds: vi.fn() })),
 }));
-// Real file I/O does not advance with fake timers; covered by its own test.
-vi.mock('../src/wa/authUpgrade.ts', () => ({
-  prepareAuthDir: vi.fn(async () => ({ upgraded: false, damaged: [] })),
-  assertUsableCreds: vi.fn(async () => {}),
-  recoverCreds: vi.fn(async () => false),
+// Covered by its own test.
+vi.mock('../src/wa/login.ts', () => ({
+  openLogin: vi.fn(async () => ({ state: {}, saveCreds: vi.fn(), close: vi.fn() })),
 }));
+
 
 interface FakeSock {
   ev: EventEmitter;
