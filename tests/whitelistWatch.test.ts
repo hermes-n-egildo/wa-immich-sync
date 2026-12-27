@@ -14,7 +14,7 @@ function setup(entries = ['Family']) {
   const logger = { warn: vi.fn() };
   const watch = () =>
     watchWhitelist({
-      sock: { ws, groupFetchAllParticipating: fetch } as never,
+      sock: { ws, groupFetchAllParticipating: fetch, user: { id: '100:7@s.whatsapp.net', lid: '900:7@lid' } } as never,
       entries,
       logger,
       onResolved,
@@ -124,4 +124,46 @@ it('reports a rename that overtook the lookup even if handling the answer fails'
   await pause();
   expect(s.onResolved).toHaveBeenCalledTimes(2); // tried again
   expect(s.onRenamed).toHaveBeenLastCalledWith([]);
+});
+
+const membership = (tag: string, participant: Record<string, string>, t = 100) => ({
+  tag: 'notification',
+  attrs: { type: 'w:gp2', from: FAMILY.id, t: String(t) },
+  content: [{ tag, attrs: {}, content: [{ tag: 'participant', attrs: { jid: '901@lid' } }, { tag: 'participant', attrs: participant }] }],
+});
+
+it.each([
+  ['remove', { jid: '900@lid' }],
+  ['remove', { jid: '100@s.whatsapp.net' }],
+  ['remove', { jid: '5@lid', phone_number: '100@s.whatsapp.net' }],
+  ['remove', { jid: '5@s.whatsapp.net', lid: '900@lid' }],
+  ['leave', { jid: '900@lid' }],
+])('no longer trusts the name of a group this account is taken out of: %s %o', async (tag, participant) => {
+  const s = setup(['Family', 'Work']);
+  await s.watch();
+  s.ws.emit('CB:notification', membership(tag, participant));
+  expect(s.onRenamed).toHaveBeenLastCalledWith([{ jid: WORK.id, name: 'Work' }]);
+  s.ws.emit('CB:notification', membership('add', participant));
+  expect(s.onRenamed).toHaveBeenLastCalledWith([{ jid: WORK.id, name: 'Work' }]);
+  s.rename(FAMILY.id, 'Family', 200); // now it is known again
+  expect(s.onRenamed.mock.lastCall![0]).toHaveLength(2);
+});
+
+it('also if that happens during the lookup', async () => {
+  const s = setup();
+  s.fetch.mockImplementationOnce(async () => {
+    s.ws.emit('CB:notification', membership('remove', { jid: '900@lid' }));
+    return { [FAMILY.id]: { ...FAMILY, subjectTime: 50 } };
+  });
+  await s.watch();
+  expect(s.onRenamed).toHaveBeenLastCalledWith([]);
+});
+
+it('keeps a group when others leave it, or when it is whitelisted by its jid', async () => {
+  const s = setup([FAMILY.id]);
+  await s.watch();
+  s.ws.emit('CB:notification', membership('remove', { jid: '902@lid' }));
+  expect(s.onRenamed).not.toHaveBeenCalled();
+  s.ws.emit('CB:notification', membership('remove', { jid: '900@lid' }));
+  expect(s.onRenamed.mock.lastCall![0]).toMatchObject([{ jid: FAMILY.id }]);
 });
