@@ -5,6 +5,7 @@ import makeWASocket, {
   fetchLatestBaileysVersion,
   proto,
   useMultiFileAuthState,
+  type BaileysEventMap,
   type SignalKeyStore,
   type WAMessage,
   type WASocket,
@@ -14,7 +15,8 @@ import qrcode from 'qrcode-terminal';
 import type { Logger } from '../logger.ts';
 import { startStallWatchdog } from '../util/stallWatchdog.ts';
 import { backoffDelayMs } from '../util/backoff.ts';
-import { assertUsableCreds, oldRecordsForgotten, prepareAuthDir, recoverCreds, restrictAccess } from './authUpgrade.ts';
+import { makeDirPrivate } from '../util/access.ts';
+import { assertUsableCreds, oldRecordsForgotten, prepareAuthDir, recoverCreds } from './authUpgrade.ts';
 
 /**
  * A healthy Baileys link exchanges keepalive frames every ~30s. Total inbound
@@ -88,10 +90,11 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
   // the pairing and group listing scripts have not.
   process.umask(0o077);
 
-  try {
-    await restrictAccess(opts.authDir);
-  } catch (err) {
-    opts.logger.warn({ err: (err as Error).message }, 'other users may be able to read the login data');
+  if (!makeDirPrivate(opts.authDir)) {
+    opts.logger.warn(
+      { authDir: opts.authDir },
+      'other users may be able to access the login data; the user this runs as must own it',
+    );
   }
   try {
     const { upgraded, damaged } = await prepareAuthDir(opts.authDir);
@@ -235,6 +238,9 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
       // They would not be sent again.
       sock.ev.flush();
       closed = true;
+      // It also removes all listeners after this event, but can still be handing
+      // over a message: it confirms one first and waits for that to be sent.
+      queueMicrotask(() => sock.ev.process(deliver));
       const statusCode = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)
         ?.output?.statusCode;
       const loggedOut = statusCode === DisconnectReason.loggedOut;
@@ -250,7 +256,7 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
     }
   });
 
-  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+  const onUpsert = async ({ messages, type }: BaileysEventMap['messages.upsert']): Promise<void> => {
     // 'notify' = fresh live messages. 'append' = messages delivered on
     // (re)connect / buffer flush — offline-queued and recent items that the
     // timing-out initial history sync never delivers. Process both so a missed
@@ -263,24 +269,26 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
         opts.logger.error(err, 'onMessage handler failed');
       }
     }
-  });
-
-  if (opts.onHistory) {
-    sock.ev.on('messaging-history.set', async ({ messages }) => {
-      try {
-        await opts.onHistory!(sock, messages);
-      } catch (err) {
-        opts.logger.error(err, 'onHistory handler failed');
-      }
-    });
-  }
+  };
+  const onHistory = async ({ messages }: BaileysEventMap['messaging-history.set']): Promise<void> => {
+    try {
+      await opts.onHistory?.(sock, messages);
+    } catch (err) {
+      opts.logger.error(err, 'onHistory handler failed');
+    }
+  };
+  const deliver = (events: Partial<BaileysEventMap>): void => {
+    if (events['messages.upsert']) void onUpsert(events['messages.upsert']);
+    if (events['messaging-history.set']) void onHistory(events['messaging-history.set']);
+  };
+  sock.ev.process(deliver);
 
   return sock;
 }
 
 /** Read the saved login data, falling back to the backup of damaged credentials. */
 async function loadLogin({ authDir, logger }: WaClientOptions): ReturnType<typeof useMultiFileAuthState> {
-  if (await recoverCreds(authDir)) logger.warn('creds.json was damaged; restored it from its backup');
+  if (await recoverCreds(authDir)) logger.warn('creds.json was damaged or not paired; restored it from another copy');
   await assertUsableCreds(authDir);
   return useMultiFileAuthState(authDir);
 }

@@ -131,7 +131,6 @@ describe('received group keys', () => {
   it.each<{ format: string; encode: (states: { senderChainKey: { seed: Uint8Array } }[]) => unknown }>([
     { format: 'byte arrays', encode: (states) => Buffer.from(JSON.stringify(states)) },
     { format: 'a list outside a buffer', encode: (states) => states },
-    { format: 'an empty record', encode: () => Buffer.from('[]') },
   ])('keeps a group key saved as $format', async ({ encode }) => {
     const key = JSON.parse(fixture.lid.content, BufferJSON.reviver) as Uint8Array;
     const states = JSON.parse(Buffer.from(key).toString(), BufferJSON.reviver);
@@ -143,6 +142,40 @@ describe('received group keys', () => {
     const dir = authDir({ [UPGRADE_MARKER]: '', 'session-1.0.json': '', 'session-2.0.json': '{}' });
     expect(await prepareAuthDir(dir)).toEqual({ upgraded: false, damaged: ['session-1.0.json'] });
     expect(readdirSync(dir).sort()).toEqual([UPGRADE_MARKER, 'session-1.0.json.damaged', 'session-2.0.json']);
+  });
+
+  it.each<{ type: 'pre-key' | 'session' | 'lid-mapping'; damaged: string; good: unknown }>([
+    { type: 'pre-key', damaged: 'null', good: Curve.generateKeyPair() },
+    { type: 'pre-key', damaged: '{}', good: Curve.generateKeyPair() },
+    { type: 'session', damaged: 'null', good: Buffer.from('session') },
+    { type: 'session', damaged: '1', good: Buffer.from('session') },
+    { type: 'lid-mapping', damaged: '{}', good: '900000000002' },
+  ])('uses and keeps the good backup of a $type that is $damaged', async ({ type, damaged, good }) => {
+    const text = JSON.stringify(good, BufferJSON.replacer);
+    const dir = authDir({ [UPGRADE_MARKER]: '', [`${type}-1.json`]: damaged, [`${type}-1.json.bak`]: text });
+    expect(await prepareAuthDir(dir)).toEqual({ upgraded: false, damaged: [`${type}-1.json`] });
+    const { state } = await useMultiFileAuthState(dir);
+    expect((await state.keys.get(type, ['1']))['1']).toEqual(JSON.parse(text, BufferJSON.reviver));
+    await state.keys.set({ [type]: { 1: good } });
+    expect(readFileSync(join(dir, `${type}-1.json`), 'utf8')).toBe(text);
+    for (const name of readdirSync(dir).filter((n) => n.endsWith('.bak'))) expect(readFileSync(join(dir, name), 'utf8')).toBe(text);
+  });
+
+  it('keeps every kind of data Baileys saves', async () => {
+    const dir = authDir({ [UPGRADE_MARKER]: '' });
+    const { state } = await useMultiFileAuthState(dir);
+    await state.keys.set({
+      'pre-key': { 1: Curve.generateKeyPair() },
+      session: { '1.0': Buffer.of(1) },
+      'sender-key-memory': { [GROUP]: {} },
+      'app-state-sync-key': { A: proto.Message.AppStateSyncKeyData.create({ keyData: Buffer.of(1) }) },
+      'app-state-sync-version': { regular: { version: 1, hash: Buffer.alloc(128), indexValueMap: {} } },
+      'lid-mapping': { 1: '2', '2_reverse': '1' },
+      'device-list': { 1: ['0'] },
+      tctoken: { '1@lid': { token: Buffer.of(1) } },
+      'identity-key': { '1.0': Buffer.alloc(33) },
+    });
+    expect(await prepareAuthDir(dir)).toEqual({ upgraded: false, damaged: [] });
   });
 
   it('sets aside any other damaged file, but never creds.json', async () => {
@@ -159,6 +192,13 @@ describe('our own group key', () => {
       when: 'the key they already had was damaged later',
       files: { [UPGRADE_MARKER]: '', [`sender-key-${GROUP}--900000000001_1--2.json`]: '{"a' },
     },
+    ...[Buffer.from('[]'), []].map((empty) => ({
+      when: `the key they already had was replaced by an empty record (${JSON.stringify(empty)})`,
+      files: {
+        [UPGRADE_MARKER]: '',
+        [`sender-key-${GROUP}--900000000001_1--2.json`]: JSON.stringify(empty, BufferJSON.replacer),
+      },
+    })),
   ])('reaches members when $when', async ({ files }) => {
     const me = { id: '15550000001:2@s.whatsapp.net', lid: '900000000001:2@lid' };
     const bobJid = '900000000002:3@lid';

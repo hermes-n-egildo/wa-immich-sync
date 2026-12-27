@@ -1,5 +1,5 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7,17 +7,25 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { inspect } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import makeWASocket, { BufferJSON, initAuthCreds, type AuthenticationState } from '@whiskeysockets/baileys';
+import makeWASocket, {
+  addTransactionCapability,
+  BufferJSON,
+  DEFAULT_CONNECTION_CONFIG,
+  initAuthCreds,
+  proto,
+  type AuthenticationState,
+} from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { openDb } from '../src/sync/db.ts';
 import { ensureOutboxDirWritable } from '../src/sync/staging.ts';
 import { startWaClient, type WaClientOptions } from '../src/wa/client.ts';
+import { setDefaultAcl } from './helpers/defaultAcl.ts';
 import { silentWaServer } from './helpers/silentWaServer.ts';
 
 /** startWaClient with Baileys' real file storage; only the network is faked. */
 vi.mock('@whiskeysockets/baileys', async (importActual) => ({
   ...(await importActual<typeof import('@whiskeysockets/baileys')>()),
-  default: vi.fn(() => ({ ev: Object.assign(new EventEmitter(), { flush: vi.fn() }), ws: new EventEmitter(), end: vi.fn() })),
+  default: vi.fn(() => ({ ev: Object.assign(new EventEmitter(), { flush: vi.fn(), process: vi.fn() }), ws: new EventEmitter(), end: vi.fn() })),
   fetchLatestBaileysVersion: vi.fn(async () => ({ version: [2, 3000, 0] })),
 }));
 
@@ -40,9 +48,20 @@ async function start(authDir: string, onMessage: WaClientOptions['onMessage'] = 
 
 const validCreds = (): string => JSON.stringify(initAuthCreds(), BufferJSON.replacer);
 /** Credentials of a device that is linked to an account. */
-const pairedCreds = (): string =>
+const pairedCreds = (changes: object = {}): string =>
   JSON.stringify(
-    { ...initAuthCreds(), me: { id: '15550000001:2@s.whatsapp.net' }, account: { details: Buffer.alloc(1) } },
+    {
+      ...initAuthCreds(),
+      me: { id: '15550000001:2@s.whatsapp.net', lid: '900000000001:2@lid' },
+      // As pairing sets it.
+      account: proto.ADVSignedDeviceIdentity.create({
+        details: Buffer.alloc(8, 1),
+        accountSignatureKey: Buffer.alloc(32, 1),
+        accountSignature: Buffer.alloc(64, 1),
+        deviceSignature: Buffer.alloc(64, 1),
+      }),
+      ...changes,
+    },
     BufferJSON.replacer,
   );
 const pick = (creds: string) => {
@@ -121,6 +140,7 @@ const INCOMPLETE = [
   incompleteCreds('noiseKey', { public: Buffer.alloc(32), private: Buffer.alloc(0) }),
   incompleteCreds('signedPreKey', { ...initAuthCreds().signedPreKey, signature: Buffer.alloc(63) }),
   incompleteCreds('registrationId', undefined),
+  ...[{}, { id: 'x' }, { id: 'x:2@s.whatsapp.net' }, { id: '@s.whatsapp.net' }, { id: '15550000001@s.whatsapp.net' }].map((me) => pairedCreds({ me })),
 ];
 
 it.each(['null', '{}', '[]', '"text"', ...INCOMPLETE])('refuses credentials that are valid JSON but not credentials: %s', async (content) => {
@@ -162,6 +182,8 @@ it.each(['{"a', 'null', '{}', ...INCOMPLETE])('recovers damaged credentials from
 
 it.each([
   { current: 'lost its pairing', saved: validCreds(), backup: pairedCreds(), used: 'backup' },
+  { current: 'has a damaged identity', saved: pairedCreds({ me: { id: '1555' } }), backup: pairedCreds(), used: 'backup' },
+  { current: 'lost its account data', saved: pairedCreds({ account: { details: '' } }), backup: pairedCreds(), used: 'backup' },
   { current: 'is not paired yet', saved: validCreds(), backup: validCreds(), used: 'saved' },
   { current: 'is paired', saved: pairedCreds(), backup: validCreds(), used: 'saved' },
   { current: 'is paired like its backup', saved: pairedCreds(), backup: pairedCreds(), used: 'saved' },
@@ -174,13 +196,47 @@ it.each([
   expect({ registrationId, me }).toEqual({ me: undefined, ...pick(files[used]) });
 });
 
-/** Give new files in a directory these permissions whatever the umask; false where unsupported. */
-function setDefaultAcl(dir: string): boolean {
-  const code = `import os, struct, sys
-os.setxattr(sys.argv[1], 'system.posix_acl_default', struct.pack('<I', 2) + b''.join(
-  struct.pack('<HHI', tag, perm, 0xffffffff) for tag, perm in [(1, 7), (4, 5), (32, 5)]))`;
-  return spawnSync('python3', ['-c', code, dir]).status === 0;
-}
+it.each<{ when: string; files: Record<string, string> }>([
+  { when: 'there were none before', files: {} },
+  { when: 'the previous ones had just become the backup', files: { 'creds.json.bak': validCreds() } },
+  { when: 'the previous ones were still in place', files: { 'creds.json': validCreds() } },
+])('uses the credentials of an interrupted first save after pairing when $when', async ({ files }) => {
+  const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
+  const paired = pairedCreds();
+  for (const [name, content] of Object.entries({ ...files, 'creds.json.tmp': paired })) writeFileSync(join(dir, name), content);
+  await start(dir);
+  expect(vi.mocked(makeWASocket).mock.lastCall![0].auth.creds).toMatchObject(pick(paired));
+  expect(readFileSync(join(dir, 'creds.json'), 'utf8')).toBe(paired);
+});
+
+it.each([
+  { what: 'half a file', content: '{"a' },
+  { what: 'credentials that are not paired', content: validCreds() },
+])('ignores $what left by an interrupted save', async ({ content }) => {
+  const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
+  const saved = pairedCreds();
+  writeFileSync(join(dir, 'creds.json.bak'), saved);
+  writeFileSync(join(dir, 'creds.json.tmp'), content);
+  await start(dir);
+  expect(vi.mocked(makeWASocket).mock.lastCall![0].auth.creds).toMatchObject(pick(saved));
+});
+
+it.each([
+  { kind: 'paired', saved: pairedCreds() },
+  { kind: 'not yet paired', saved: validCreds() },
+])('does not need to read other copies of usable credentials ($kind)', async ({ saved }) => {
+  const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
+  writeFileSync(join(dir, 'creds.json'), saved);
+  for (const suffix of ['bak', 'tmp']) mkdirSync(join(dir, `creds.json.${suffix}`)); // cannot be read like a file
+  await start(dir);
+  expect(vi.mocked(makeWASocket).mock.lastCall![0].auth.creds).toMatchObject(pick(saved));
+});
+
+it('does not start over as a new device when the only copy of the credentials cannot be read', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
+  mkdirSync(join(dir, 'creds.json.tmp'));
+  await expect(start(dir)).rejects.toThrow(/^cannot read .* \(EISDIR\)/);
+});
 
 it('keeps files private where a default ACL overrides the umask', async ({ skip }) => {
   const parent = mkdtempSync(join(tmpdir(), 'auth-files-'));
@@ -287,6 +343,52 @@ describe('reconnecting', () => {
     await sock.end(new Error('connection lost'));
     server.close();
     await expect.poll(() => received).toEqual(['A', 'B']);
+  });
+
+  it('processes a message whose confirmation was still being sent when the connection was lost', async () => {
+    const actual = await vi.importActual<typeof import('@whiskeysockets/baileys')>('@whiskeysockets/baileys');
+    const server = await silentWaServer();
+    vi.mocked(makeWASocket).mockImplementationOnce((config) =>
+      actual.default({ ...config, waWebSocketUrl: server.url, logger }),
+    );
+    const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
+    writeFileSync(join(dir, 'creds.json'), pairedCreds());
+    const received: unknown[] = [];
+    await start(dir, (_, { key, message }) => void received.push([key.id, message?.conversation]));
+    const sock = sockets().results.at(-1)!.value as ReturnType<typeof makeWASocket>;
+    await expect.poll(() => sock.ws.isOpen).toBe(true);
+
+    // A group member whose key we already have sends a message.
+    const [group, author] = ['120363000000000000@g.us', '900000000002:3@lid'];
+    const memory = addTransactionCapability({ get: async () => ({}), set: async () => {} }, logger, DEFAULT_CONNECTION_CONFIG.transactionOpts);
+    const member = DEFAULT_CONNECTION_CONFIG.makeSignalRepository({ creds: initAuthCreds(), keys: memory }, logger);
+    const plain = proto.Message.encode({ conversation: 'photo' }).finish();
+    const sent = await member.encryptGroupMessage({ group, meId: author, data: Buffer.concat([plain, Buffer.of(1)]) });
+    await sock.signalRepository.processSenderKeyDistributionMessage({
+      item: { groupId: group, axolotlSenderKeyDistributionMessage: sent.senderKeyDistributionMessage },
+      authorJid: author,
+    });
+
+    // The confirmation goes out, but the socket reports that only later.
+    const { socket } = sock.ws as unknown as { socket: { send: (data: Uint8Array, done: (err?: Error) => void) => void } };
+    const send = socket.send.bind(socket);
+    const reports: (() => void)[] = [];
+    socket.send = (data, done) => send(data, (err) => void reports.push(() => done(err)));
+    sock.ws.emit('CB:message', {
+      tag: 'message',
+      attrs: { id: 'LATE', from: group, participant: author, addressing_mode: 'lid', type: 'text', t: '1700000000' },
+      content: [{ tag: 'enc', attrs: { v: '2', type: 'skmsg' }, content: sent.ciphertext }],
+    });
+    await expect.poll(() => reports.length).toBe(1);
+    const closed = new Promise<void>((resolve) => {
+      sock.ev.on('connection.update', ({ connection }) => void (connection === 'close' && resolve()));
+    });
+    server.close();
+    await closed;
+    await delay(150); // more than Baileys takes to hand over what it holds back
+    expect(received).toEqual([]);
+    reports[0]!();
+    await expect.poll(() => received).toEqual([['LATE', 'photo']]);
   });
 
   it('refuses keys from the old connection, which could be older than the new ones', async () => {

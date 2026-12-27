@@ -22,7 +22,7 @@ import { startWaClient } from '../src/wa/client.ts';
  * on the first blip.
  */
 vi.mock('@whiskeysockets/baileys', () => ({
-  default: vi.fn(() => ({ ev: Object.assign(new EventEmitter(), { flush: vi.fn() }), ws: new EventEmitter(), end: vi.fn() })),
+  default: vi.fn(() => ({ ev: Object.assign(new EventEmitter(), { flush: vi.fn(), process: vi.fn() }), ws: new EventEmitter(), end: vi.fn() })),
   DisconnectReason: { loggedOut: 401 },
   proto: { HistorySync: { HistorySyncType: { FULL: 2, RECENT: 3 } } },
   fetchLatestBaileysVersion: vi.fn(async () => ({ version: [2, 3000, 0] })),
@@ -30,7 +30,6 @@ vi.mock('@whiskeysockets/baileys', () => ({
 }));
 // Real file I/O does not advance with fake timers; covered by its own test.
 vi.mock('../src/wa/authUpgrade.ts', () => ({
-  restrictAccess: vi.fn(async () => {}),
   prepareAuthDir: vi.fn(async () => ({ upgraded: false, damaged: [] })),
   assertUsableCreds: vi.fn(async () => {}),
   recoverCreds: vi.fn(async () => false),

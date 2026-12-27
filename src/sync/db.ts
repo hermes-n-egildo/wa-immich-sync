@@ -1,6 +1,7 @@
-import { chmodSync, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import Database from 'better-sqlite3';
+import { databaseFiles, makePrivate } from '../util/access.ts';
 
 /**
  * Open the sqlite database used by both the dedup store and the outbox.
@@ -12,8 +13,9 @@ export function openDb(path: string): Database.Database {
     mkdirSync(dirname(path), { recursive: true });
     // Created here rather than by SQLite so that it is private before it has content.
     // Appending nothing leaves alone one that another process has just created.
-    if (!existsSync(path)) writeFileSync(path, '', { flag: 'a' });
-    restrictAccess(path);
+    if (!existsSync(path)) writeFileSync(path, '', { flag: 'a', mode: 0o600 });
+    // SQLite gives the files it creates next to it the same permissions.
+    databaseFiles(path).forEach(makePrivate);
   }
   const db = new Database(path);
   db.pragma('journal_mode = WAL');
@@ -25,20 +27,4 @@ export function openDb(path: string): Database.Database {
   // under NORMAL. FULL fsyncs the WAL on every commit, closing that gap.
   db.pragma('synchronous = FULL');
   return db;
-}
-
-/**
- * Take away other users' access to the database. One from an earlier version can be
- * open to them, and so can a new one where a default ACL overrides the umask. SQLite
- * gives the files it creates next to it the same permissions.
- */
-function restrictAccess(path: string): void {
-  for (const file of [path, `${path}-wal`, `${path}-shm`]) {
-    const mode = statSync(file, { throwIfNoEntry: false })?.mode ?? 0;
-    try {
-      if (mode & 0o077) chmodSync(file, mode & 0o700);
-    } catch {
-      // Not the owner. It can still be used, with the permissions it has.
-    }
-  }
 }

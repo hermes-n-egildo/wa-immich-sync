@@ -23,6 +23,7 @@ import { OldestAnchors, startBackfill } from './sync/backfill.ts';
 import { handleBackfillMessage } from './sync/backfillIngest.ts';
 import { resolveWhitelist } from './wa/groupResolver.ts';
 import { startWaClient } from './wa/client.ts';
+import { warnIfExposed } from './util/access.ts';
 import { createGate } from './util/gate.ts';
 import { AlertStore } from './alert/alertStore.ts';
 import { createAlerter } from './alert/alerter.ts';
@@ -80,6 +81,7 @@ async function main(): Promise<void> {
   await ensureOutboxDirWritable(outboxDir, outboxGuards());
 
   const db = openDb(dedupDb);
+  warnIfExposed(logger, outboxDir, dedupDb);
   // DedupStore must be constructed before OutboxStore on this shared
   // connection: OutboxStore.markSyncedAndRemove writes to the `synced` table
   // that DedupStore's constructor creates.
