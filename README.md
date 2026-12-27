@@ -195,13 +195,17 @@ once the messages missed meanwhile have come in. Reactions only go to groups
 that are whitelisted at that moment. Once the daemon learns that a group was
 renamed and no longer matches, it starts no new ones there, but one it is already
 sending can still arrive, and a member's device can still ask for an earlier one
-again. Media from that group is still copied until the next reconnect. If it is
-renamed back before then, its reactions resume at once. If the linked account is
-removed from a group whitelisted by name, or leaves it, and is added again, reactions
-wait for the next reconnect too, because the name can have changed meanwhile. The
-same goes for a group renamed twice within a second. A group that did not match when
-the connection opened is picked up at the next reconnect. Files that come from a chat
-export get no reactions.
+again. A retry of the captured emoji then gets an empty reaction, which may clear
+an existing reaction but cannot replace it with an outdated captured emoji. The
+same happens if the upload state cannot be read. Media from that group is still
+copied until the next reconnect. If it is renamed back before then, its reactions
+resume at once. If the linked account is
+removed from a group whitelisted by name, or leaves it, and is added again, its
+name is treated as unknown because it can have changed meanwhile. The same goes
+for conflicting renames within one second. Reactions wait for the next reconnect,
+unless a newer matching rename confirms the name on this connection. A group that
+did not match when the connection opened is picked up at the next reconnect. Files
+that come from a chat export get no reactions.
 
 ## Backfill (older media)
 
