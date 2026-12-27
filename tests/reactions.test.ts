@@ -370,6 +370,20 @@ describe('progress reactions', () => {
     expect(s.reactor.updateOutgoing(message('⏳'))).toEqual(message('⏳'));
   });
 
+  it('shows stored without waiting when captured fails after the upload finished', async () => {
+    const s = setup();
+    const wa = fakeSock();
+    let fail!: (err: Error) => void;
+    wa.relayMessage.mockReturnValueOnce(new Promise((_, reject) => (fail = reject)));
+    s.reactor.connect(wa.sock, [G]);
+    s.capture();
+    await settle();
+    s.sync();
+    fail(new Error('Server rejected the message'));
+    await settle();
+    expect(wa.sent()).toEqual(['A1⏳', 'A1✅']);
+  });
+
   it('leaves captured in place when stored is not shown', () => {
     const s = setup({ emojis: { captured: '⏳' } });
     s.capture();
@@ -385,6 +399,7 @@ describe('progress reactions', () => {
     s.reactor.connect(wa.sock, [G]);
     s.capture();
     await settle();
+    vi.spyOn(s.store, 'tidy').mockImplementationOnce(() => {}); // the hourly one
     s.clock.at += 7 * DAY + 1000;
     await settle();
     s.reactor.connect(wa.sock, [G]);
