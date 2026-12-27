@@ -233,8 +233,8 @@ to read new media, and group members unable to read its messages. Any such copy 
 to the linked account: store it as a credential and delete it.
 
 If a login file is damaged, for example by a power loss, or the daemon may not read it, the next
-start or reconnect renames it to `.damaged` and uses its backup, or WhatsApp exchanges that key
-again. Credentials (`creds.json`) are restored from their backup, or from a save that was interrupted
+start, reconnect or save of that file renames it to `.damaged`. The daemon then uses its backup, or
+WhatsApp exchanges that key again. Credentials (`creds.json`) are restored from their backup, or from a save that was interrupted
 before it was complete. Without a good copy, or when the login data cannot be repaired or saved, the
 daemon does not connect, and WhatsApp keeps new messages for it. It then does not start; if it is
 already running, it keeps trying and uploading what it has, and the health check reports the lost

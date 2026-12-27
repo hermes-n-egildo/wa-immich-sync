@@ -17,7 +17,7 @@ import type { Logger } from '../logger.ts';
 import { startStallWatchdog } from '../util/stallWatchdog.ts';
 import { backoffDelayMs } from '../util/backoff.ts';
 import { makeDirPrivate } from '../util/access.ts';
-import { assertUsableCreds, prepareAuthDir, recoverCreds } from './authUpgrade.ts';
+import { assertUsableCreds, prepareAuthDir, protectBackups, recoverCreds } from './authUpgrade.ts';
 
 /**
  * A healthy Baileys link exchanges keepalive frames every ~30s. Total inbound
@@ -106,9 +106,14 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
   const writes = new Set<Promise<void>>();
   let last: Promise<unknown> = Promise.resolve();
   const save = (files: string[], write: () => Promise<void>): Promise<void> => {
-    // Baileys cannot be told the mode of new files, but keeps that of a `.tmp` that
-    // is already there. One save at a time, so that no other one uses it up.
-    const saving = isPrivate ? write() : last.then(() => createPrivate(opts.authDir, files)).then(write);
+    const names = files.map((file) => file.replace(/[/\\]/g, '__').replace(/:/g, '-')); // as Baileys does
+    // One save at a time, so that no other one changes the files after they are prepared.
+    const saving = last.then(async () => {
+      const damaged = await protectBackups(opts.authDir, names);
+      if (damaged.length > 0) opts.logger.warn({ damaged }, 'set aside login files that were damaged while running');
+      if (!isPrivate) await createPrivate(opts.authDir, names);
+      await write();
+    });
     const done = saving.catch(() => {}).finally(() => writes.delete(done));
     writes.add(done);
     last = done;
@@ -303,11 +308,13 @@ async function loadLogin({ authDir, logger }: WaClientOptions): ReturnType<typeo
   return useMultiFileAuthState(authDir).catch(unreadable);
 }
 
-/** Create the temporary files Baileys will save these through, readable only by us. */
+/**
+ * Create the temporary files Baileys will save these through, readable only by us.
+ * It cannot be told the mode of new files, but keeps that of one already there.
+ */
 async function createPrivate(authDir: string, files: string[]): Promise<void> {
   for (const file of files) {
-    const name = file.replace(/[/\\]/g, '__').replace(/:/g, '-'); // as Baileys does
-    await writeFile(join(authDir, `${name}.tmp`), '', { flag: 'a', mode: 0o600 });
+    await writeFile(join(authDir, `${file}.tmp`), '', { flag: 'a', mode: 0o600 });
   }
 }
 

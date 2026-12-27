@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -40,6 +40,13 @@ describe('heartbeat', () => {
     await writeHeartbeat(path, { daemon: 1000, wa: null });
     const { readdir } = await import('node:fs/promises');
     expect(await readdir(dir)).toEqual(['health.json']);
+  });
+
+  it('is private even if an interrupted write by an older version left a readable temp file', async () => {
+    const path = join(tmp(), 'health.json');
+    writeFileSync(`${path}.tmp`, '{', { mode: 0o644 });
+    await writeHeartbeat(path, { daemon: 1000, wa: null });
+    expect(statSync(path).mode & 0o777).toBe(0o600);
   });
 
   it('returns null for a missing file', async () => {
