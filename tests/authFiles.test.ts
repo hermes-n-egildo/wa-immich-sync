@@ -105,7 +105,7 @@ it('keeps login files private, including the temporary and backup ones', async (
   // Make the final rename fail so the temporary file stays behind.
   const blocked = join(mkdtempSync(join(tmpdir(), 'auth-files-')), 'auth');
   const saveBlocked = await start(blocked);
-  mkdirSync(join(blocked, 'creds.json'));
+  writeFileSync(join(blocked, 'creds.json'), validCreds());
   mkdirSync(join(blocked, 'creds.json.bak', 'x'), { recursive: true });
   saveBlocked();
   await expect.poll(() => errors.mock.calls.length).toBe(1);
@@ -228,6 +228,51 @@ it.each<{ when: string; files: Record<string, string> }>([
   await start(dir);
   expect(vi.mocked(makeWASocket).mock.lastCall![0].auth.creds).toMatchObject(pick(paired));
   expect(readFileSync(join(dir, 'creds.json'), 'utf8')).toBe(paired);
+});
+
+it('uses the credentials of an interrupted very first save, before pairing', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
+  const first = validCreds();
+  writeFileSync(join(dir, 'creds.json.tmp'), first);
+  await start(dir);
+  expect(vi.mocked(makeWASocket).mock.lastCall![0].auth.creds).toMatchObject(pick(first));
+  expect(readFileSync(join(dir, 'creds.json'), 'utf8')).toBe(first);
+});
+
+it.each(['creds.json', 'creds.json.bak'])('does not start over unpaired when %s is damaged and a save was interrupted', async (name) => {
+  const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
+  writeFileSync(join(dir, name), '{"a');
+  writeFileSync(join(dir, 'creds.json.tmp'), validCreds());
+  await expect(start(dir)).rejects.toThrow(/is damaged/);
+});
+
+it.each(['{"a', 'null'])('keeps a good backup when a file is damaged while running: %s', async (damaged) => {
+  const warnings = vi.spyOn(logger, 'warn');
+  const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
+  const creds = validCreds();
+  for (const name of ['creds.json', 'creds.json.bak']) writeFileSync(join(dir, name), creds);
+  const saveCreds = await start(dir);
+  const { keys } = (vi.mocked(makeWASocket).mock.lastCall![0] as { auth: AuthenticationState }).auth;
+  const id = 'a/b';
+  const set = (n: number) => keys.set({ 'app-state-sync-key': { [id]: { keyData: Buffer.of(n) } } } as never);
+  await set(1);
+  await set(2);
+  const key = 'app-state-sync-key-a__b.json';
+  const backup = readFileSync(join(dir, `${key}.bak`), 'utf8');
+
+  for (const name of ['creds.json', key]) writeFileSync(join(dir, name), damaged);
+  saveCreds();
+  await set(3);
+  expect(readFileSync(join(dir, `${key}.bak`), 'utf8')).toBe(backup);
+  expect(readFileSync(join(dir, 'creds.json.bak'), 'utf8')).toBe(creds);
+  expect(readFileSync(join(dir, 'creds.json'), 'utf8')).toBe(creds);
+  for (const name of ['creds.json', key]) {
+    expect(readFileSync(join(dir, `${name}.damaged`), 'utf8')).toBe(damaged);
+    expect(warnings).toHaveBeenCalledWith({ damaged: [name] }, expect.any(String));
+  }
+  // Good files still become the backup.
+  await set(4);
+  expect(JSON.parse(readFileSync(join(dir, `${key}.bak`), 'utf8'))).toEqual(JSON.parse(JSON.stringify({ keyData: Buffer.of(3) }, BufferJSON.replacer)));
 });
 
 it('finishes a save of paired credentials that was interrupted at the end', async () => {
@@ -568,10 +613,11 @@ describe('reconnecting', () => {
 
   it('does not set credentials aside while the old connection is replacing them', async () => {
     const { path, creds, id, saveCreds, drop } = await connected();
-    writeFileSync(path, 'null');
     // A save blocks on this pipe until something reads from it.
     execFileSync('mkfifo', [`${path}.tmp`]);
     saveCreds();
+    await delay(200); // more than the save takes to get there
+    writeFileSync(path, 'null');
     drop();
     vi.advanceTimersByTime(5_000);
     await delay(200); // more than a reconnect takes here

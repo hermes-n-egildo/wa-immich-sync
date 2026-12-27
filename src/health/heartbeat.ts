@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
 /**
@@ -26,6 +26,8 @@ export interface Heartbeat {
 export async function writeHeartbeat(path: string, beat: Heartbeat): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
   const tmpPath = `${path}.tmp`;
+  // One left by an interrupted write would keep its mode.
+  await rm(tmpPath, { force: true });
   await writeFile(tmpPath, JSON.stringify(beat), { mode: 0o600 });
   await rename(tmpPath, path);
 }
