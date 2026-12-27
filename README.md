@@ -105,6 +105,10 @@ npm run pair
 Scan the QR: **WhatsApp → Linked Devices → Link a device**. Auth is saved under `data/auth/`.
 Press `Ctrl+C` once connected.
 
+This step does not ask WhatsApp for its full history, and drops older messages that arrive while it
+runs. To get the most from `BACKFILL=true`, skip it if you already know your group names or JIDs:
+start the daemon (step 3) and scan the QR in its log instead.
+
 ### 2. Find your group names
 
 ```bash
@@ -136,8 +140,8 @@ All configuration is via environment variables (see `.env.example`):
 | `ALBUM_MODE` | | `per-group` | `per-group` \| `single` \| `none` |
 | `SINGLE_ALBUM_NAME` | | `WhatsApp` | Album name when `ALBUM_MODE=single` |
 | `MEDIA_TYPES` | | `image,video` | Subset of `image,video` |
-| `BACKFILL` | | `true` | Request WhatsApp history sync on link |
-| `WA_AUTH_DIR` | | `./data/auth` | Where Baileys stores auth |
+| `BACKFILL` | | `true` | Page back through older messages, and request WhatsApp's full history when the daemon itself is paired (not `npm run pair`) |
+| `WA_AUTH_DIR` | | `./data/auth` | Where Baileys stores auth. Use a directory for nothing else |
 | `DEDUP_DB` | | `./data/synced.db` | sqlite dedup database |
 | `OUTBOX_DIR` | | `./data/outbox` | Where media is staged before upload. Must be a directory used for nothing else: the daemon refuses to start if it is the same as, contains, or sits inside `WA_AUTH_DIR` or the `DEDUP_DB` **file** itself (not just its parent directory — `OUTBOX_DIR=./data/outbox` alongside `DEDUP_DB=./data/synced.db` is the shipped default and stays legal), and it also refuses to start if the directory already has unrelated files in it. Its startup sweep deletes every unrecognised file from this directory, so give it a dedicated, empty directory. |
 | `DRAIN_INTERVAL_MS` | | `30000` | How often the drain loop checks for due rows (plus one immediate pass on boot) |
@@ -212,6 +216,35 @@ docker compose down       # stop
 `./data` is mounted so WhatsApp auth + the dedup db survive restarts. To reach an Immich server on
 the host, set `IMMICH_URL=http://host.docker.internal:2283`. If Immich runs in its own Docker
 stack, see the commented `networks:` block in `docker-compose.yml`.
+
+### Upgrading from Baileys 6.x, and going back
+
+Baileys 7 cannot use the login data of 6.x reliably, so the new version keeps its own in
+`auth.db`, inside `WA_AUTH_DIR`, and has to be **paired again once**: run `npm run pair`, or start the
+daemon and scan the QR in its log. The dedup database and the outbox are not affected. Until it is
+paired nothing new is received, and messages sent before that may never reach the new device, so
+upgrade at a quiet moment and check for missing photos afterwards.
+
+The old login files are kept, but only the user the daemon runs as can still read them. To go back,
+start the old version again as that user; it uses them. Once the new version works, remove the old
+entry under WhatsApp → Linked devices and delete everything in `WA_AUTH_DIR` except `auth.db` and
+the `auth.db-wal` and `auth.db-shm` files next to it. The old files grant access to the linked
+account for as long as that entry exists.
+
+Do not restore an older copy of `auth.db` once the daemon has connected again. WhatsApp's encryption
+keys move on with every message, so with an old copy it may be unable to read new media, and group
+members unable to read its messages. Any copy grants access to the account: store it as a credential.
+
+If the login data cannot be read or saved, the daemon does not connect, and WhatsApp keeps new
+messages for it. It then does not start; if it is already running, it disconnects and keeps trying
+and uploading what it has, and the health check reports the lost link. If `auth.db` is damaged or empty,
+stop the daemon, delete `auth.db`, `auth.db-wal` and `auth.db-shm`, and pair again. A single damaged
+key does not stop it: the key is ignored, with an error in the log, and WhatsApp is asked for a new one.
+
+Files the daemon creates are readable only by the user it runs as, and at startup it removes other
+users' access to `WA_AUTH_DIR`, `OUTBOX_DIR` and the dedup database. It cannot do that for files that
+belong to another user, or on a mount without permissions; it then logs a warning and carries on.
+Files elsewhere from an earlier version keep their permissions.
 
 ## Scripts
 

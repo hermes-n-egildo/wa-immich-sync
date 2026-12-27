@@ -1,7 +1,8 @@
 import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
-  useMultiFileAuthState,
+  proto,
+  type BaileysEventMap,
   type WAMessage,
   type WASocket,
 } from '@whiskeysockets/baileys';
@@ -10,6 +11,7 @@ import qrcode from 'qrcode-terminal';
 import type { Logger } from '../logger.ts';
 import { startStallWatchdog } from '../util/stallWatchdog.ts';
 import { backoffDelayMs } from '../util/backoff.ts';
+import { openLogin } from './login.ts';
 
 /**
  * A healthy Baileys link exchanges keepalive frames every ~30s. Total inbound
@@ -78,7 +80,10 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
   // Reset by a successful 'open' so a healthy link always reconnects promptly.
   let reconnectAttempt = opts.reconnectAttempt ?? 0;
 
-  const { state, saveCreds } = await useMultiFileAuthState(opts.authDir);
+  // Login data is for this user only. The daemon has already done this; the
+  // pairing and group listing scripts have not.
+  process.umask(0o077);
+
   // Keep Baileys' own logging quiet; our app logger handles the useful events.
   const waLogger = pino({ level: 'warn' });
 
@@ -86,11 +91,23 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
   const { version } = await fetchLatestBaileysVersion();
   opts.logger.info({ waVersion: version.join('.') }, 'using WhatsApp web version');
 
+  // WhatsApp keeps new messages while disconnected. The attempts add up even if the
+  // connection had opened, so that lasting trouble cannot become a storm.
+  const { state, saveCreds } = await openLogin(opts.authDir, opts.logger, () => {
+    reconnectAttempt = opts.reconnectAttempt ?? 0;
+    queueMicrotask(() => void sock.end(new Error('login data unusable')));
+  });
   const sock = makeWASocket({
     version,
     auth: state,
     logger: waLogger,
     syncFullHistory: opts.syncFullHistory,
+    // Baileys 7 drops FULL history unless told otherwise, even when it was
+    // requested above. The other types stay on without backfill: they carry the
+    // LID mappings 7.x needs to decrypt, and their messages are ignored because
+    // no onHistory handler is registered.
+    shouldSyncHistoryMessage: ({ syncType }) =>
+      opts.syncFullHistory || syncType !== proto.HistorySync.HistorySyncType.FULL,
     markOnlineOnConnect: false,
   });
 
@@ -146,44 +163,28 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
 
     if (connection === 'close') {
       watchdog.stop();
+      // While catching up after being offline, Baileys holds messages back that
+      // it has already confirmed to WhatsApp, and drops them after this event.
+      // They would not be sent again.
+      sock.ev.flush();
       const statusCode = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)
         ?.output?.statusCode;
       const loggedOut = statusCode === DisconnectReason.loggedOut;
       opts.logger.warn({ statusCode, loggedOut }, 'WhatsApp connection closed');
 
       if (loggedOut) {
-        opts.logger.error('Logged out by WhatsApp. Delete the auth dir and re-run `npm run pair`.');
+        opts.logger.error(
+          { authDir: opts.authDir },
+          'Logged out by WhatsApp. Stop the daemon, delete auth.db, auth.db-wal and auth.db-shm in the auth dir, and pair again.',
+        );
         return;
       }
-      // Transient disconnect: recreate the socket (listeners re-register),
-      // spacing attempts out so a persistent rejection cannot become a storm.
-      const nextAttempt = reconnectAttempt + 1;
-      const delayMs = backoffDelayMs(reconnectAttempt, {
-        baseMs: RECONNECT_BASE_MS,
-        maxMs: RECONNECT_MAX_MS,
-        jitterRatio: RECONNECT_JITTER,
-      });
-      opts.logger.info({ attempt: nextAttempt, delayMs }, 'scheduling WhatsApp reconnect');
-      try {
-        opts.onReconnectScheduled?.({ attempt: nextAttempt, delayMs, statusCode });
-      } catch (err) {
-        // This handler is synchronous and inside Baileys' event emitter; a
-        // throw here would escape into the emitter and skip the reconnect
-        // scheduled below, turning an alerting failure into a dead link.
-        opts.logger.warn(
-          { err: err instanceof Error ? err.message : String(err) },
-          'onReconnectScheduled threw',
-        );
-      }
-      setTimeout(() => {
-        startWaClient({ ...opts, reconnectAttempt: nextAttempt }).catch((err) =>
-          opts.logger.error(err, 'reconnect failed'),
-        );
-      }, delayMs);
+      // Transient disconnect: recreate the socket (listeners re-register).
+      scheduleReconnect(opts, reconnectAttempt, statusCode);
     }
   });
 
-  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+  const onUpsert = async ({ messages, type }: BaileysEventMap['messages.upsert']): Promise<void> => {
     // 'notify' = fresh live messages. 'append' = messages delivered on
     // (re)connect / buffer flush — offline-queued and recent items that the
     // timing-out initial history sync never delivers. Process both so a missed
@@ -196,17 +197,57 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
         opts.logger.error(err, 'onMessage handler failed');
       }
     }
-  });
-
-  if (opts.onHistory) {
-    sock.ev.on('messaging-history.set', async ({ messages }) => {
-      try {
-        await opts.onHistory!(sock, messages);
-      } catch (err) {
-        opts.logger.error(err, 'onHistory handler failed');
-      }
-    });
-  }
+  };
+  const onHistory = async ({ messages }: BaileysEventMap['messaging-history.set']): Promise<void> => {
+    try {
+      await opts.onHistory?.(sock, messages);
+    } catch (err) {
+      opts.logger.error(err, 'onHistory handler failed');
+    }
+  };
+  const deliver = (events: Partial<BaileysEventMap>): void => {
+    if (events['messages.upsert']) void onUpsert(events['messages.upsert']);
+    if (events['messaging-history.set']) void onHistory(events['messaging-history.set']);
+  };
+  sock.ev.process(deliver);
+  // Baileys removes all listeners when a connection ends, but can still be handing
+  // over a message: it confirms one first and waits for that to be sent.
+  const { destroy } = sock.ev;
+  sock.ev.destroy = () => {
+    destroy();
+    sock.ev.process(deliver);
+  };
 
   return sock;
+}
+
+/**
+ * Connect again, after a delay that grows with the number of `failures` in a row
+ * so that a persistent rejection cannot become a storm. If that fails before
+ * there is a socket, as when the login data cannot be read, no close event would
+ * follow, so it schedules the next attempt itself. Uploads go on meanwhile, and
+ * the health check reports the missing link.
+ */
+function scheduleReconnect(opts: WaClientOptions, failures: number, statusCode?: number): void {
+  const attempt = failures + 1;
+  const delayMs = backoffDelayMs(failures, {
+    baseMs: RECONNECT_BASE_MS,
+    maxMs: RECONNECT_MAX_MS,
+    jitterRatio: RECONNECT_JITTER,
+  });
+  opts.logger.info({ attempt, delayMs }, 'scheduling WhatsApp reconnect');
+  try {
+    opts.onReconnectScheduled?.({ attempt, delayMs, statusCode });
+  } catch (err) {
+    // Called from inside Baileys' event emitter; a throw here would escape into
+    // it and skip the reconnect scheduled below, turning an alerting failure
+    // into a dead link.
+    opts.logger.warn({ err: err instanceof Error ? err.message : String(err) }, 'onReconnectScheduled threw');
+  }
+  setTimeout(() => {
+    startWaClient({ ...opts, reconnectAttempt: attempt }).catch((err) => {
+      opts.logger.error(err, 'reconnect failed');
+      scheduleReconnect(opts, attempt);
+    });
+  }, delayMs);
 }

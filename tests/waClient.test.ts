@@ -22,11 +22,16 @@ import { startWaClient } from '../src/wa/client.ts';
  * on the first blip.
  */
 vi.mock('@whiskeysockets/baileys', () => ({
-  default: vi.fn(() => ({ ev: new EventEmitter(), ws: new EventEmitter(), end: vi.fn() })),
+  default: vi.fn(() => ({ ev: Object.assign(new EventEmitter(), { flush: vi.fn(), process: vi.fn() }), ws: new EventEmitter(), end: vi.fn() })),
   DisconnectReason: { loggedOut: 401 },
+  proto: { HistorySync: { HistorySyncType: { FULL: 2, RECENT: 3 } } },
   fetchLatestBaileysVersion: vi.fn(async () => ({ version: [2, 3000, 0] })),
-  useMultiFileAuthState: vi.fn(async () => ({ state: {}, saveCreds: vi.fn() })),
 }));
+// Covered by its own test.
+vi.mock('../src/wa/login.ts', () => ({
+  openLogin: vi.fn(async () => ({ state: {}, saveCreds: vi.fn() })),
+}));
+
 
 interface FakeSock {
   ev: EventEmitter;
@@ -63,6 +68,23 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+describe('startWaClient history filter', () => {
+  it.each([
+    { backfill: true, full: true },
+    { backfill: false, full: false },
+  ])('accepts FULL history only with backfill ($backfill), and always RECENT', async ({ backfill, full }) => {
+    await startWaClient({
+      authDir: '/tmp/does-not-matter',
+      syncFullHistory: backfill,
+      logger,
+      onMessage: () => {},
+    });
+    const accepts = sockFactory.mock.calls[0]![0].shouldSyncHistoryMessage!;
+    expect(accepts({ syncType: 2 })).toBe(full);
+    expect(accepts({ syncType: 3 })).toBe(true);
+  });
 });
 
 describe('startWaClient reconnect scheduling', () => {

@@ -6,6 +6,7 @@ import { DedupStore } from '../src/sync/dedupStore.ts';
 import { OutboxStore } from '../src/sync/outboxStore.ts';
 import { importFolder } from '../src/sync/importFolder.ts';
 import { ensureOutboxDirWritable } from '../src/sync/staging.ts';
+import { warnIfExposed } from '../src/util/access.ts';
 
 /**
  * Bulk-import a WhatsApp "Export chat (with media)" folder into the outbox.
@@ -34,6 +35,8 @@ function pickAlbumName(): string {
 }
 
 async function main(): Promise<void> {
+  process.umask(0o077); // as the daemon
+
   const folder = process.argv[2];
   if (!folder || folder.startsWith('--')) {
     logger.error('Usage: npx tsx scripts/import-export.ts <folder> [--album "Name"]');
@@ -50,6 +53,7 @@ async function main(): Promise<void> {
   // next to synced.db/auth/ here, then have the daemon refuse to boot on it.
   await ensureOutboxDirWritable(outboxDir, outboxGuards());
   const db = openDb(getDedupDb());
+  warnIfExposed(logger, outboxDir, getDedupDb());
   // DedupStore before OutboxStore: OutboxStore's constructor assumes the
   // `synced` table (created by DedupStore) already exists on this connection.
   const dedup = new DedupStore(db);

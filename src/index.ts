@@ -23,11 +23,15 @@ import { OldestAnchors, startBackfill } from './sync/backfill.ts';
 import { handleBackfillMessage } from './sync/backfillIngest.ts';
 import { resolveWhitelist } from './wa/groupResolver.ts';
 import { startWaClient } from './wa/client.ts';
+import { warnIfExposed } from './util/access.ts';
 import { createGate } from './util/gate.ts';
 import { AlertStore } from './alert/alertStore.ts';
 import { createAlerter } from './alert/alerter.ts';
 import { startHealthMonitor } from './health/monitor.ts';
 import { describeGap, detectGaps, lastCapturedByGroup } from './sync/gapDetect.ts';
+
+/** Pause before asking for the groups again, when WhatsApp did not answer. */
+const GROUP_RETRY_MS = 30_000;
 
 /** WhatsApp message timestamp (seconds), tolerant of number | Long | undefined. */
 function tsSecOf(m: WAMessage): number {
@@ -36,6 +40,9 @@ function tsSecOf(m: WAMessage): number {
 }
 
 async function main(): Promise<void> {
+  // Before any file is created: they hold login data, group IDs and photos.
+  process.umask(0o077);
+
   const config = loadConfig();
   const { immichUrl, immichApiKey } = loadImmichEnv();
 
@@ -65,7 +72,7 @@ async function main(): Promise<void> {
   // The startup sweep below deletes every regular file it doesn't recognise
   // from outboxDir. If OUTBOX_DIR is ever misconfigured to overlap the dedup
   // db file or the WhatsApp auth dir — a one-character `.env` edit, e.g.
-  // OUTBOX_DIR=./data — that sweep deletes synced.db or creds.json instead of
+  // OUTBOX_DIR=./data — that sweep deletes synced.db or auth.db instead of
   // orphaned staged media. Refuse to start rather than risk it. Guarded with
   // the dedup db's own file path, not its parent directory: the shipped
   // defaults (OUTBOX_DIR=./data/outbox, DEDUP_DB=./data/synced.db,
@@ -77,6 +84,7 @@ async function main(): Promise<void> {
   await ensureOutboxDirWritable(outboxDir, outboxGuards());
 
   const db = openDb(dedupDb);
+  warnIfExposed(logger, outboxDir, dedupDb);
   // DedupStore must be constructed before OutboxStore on this shared
   // connection: OutboxStore.markSyncedAndRemove writes to the `synced` table
   // that DedupStore's constructor creates.
@@ -186,7 +194,8 @@ async function main(): Promise<void> {
   // before groupFetchAllParticipating() resolves the whitelist. Processing
   // against an empty whitelist drops real messages as "not whitelisted"
   // (photos queued while the host was off land exactly in that batch). Hold
-  // all message processing until the first whitelist resolution completes.
+  // all message processing until the first whitelist resolution succeeds, even if
+  // that takes another connection: WhatsApp does not send them again.
   const whitelistGate = createGate();
 
   await startWaClient({
@@ -248,7 +257,7 @@ async function main(): Promise<void> {
       noteWaActivity();
       logger.info('ready — resolving groups');
 
-      try {
+      const resolveGroups = async (): Promise<void> => {
         const groupsMap = await sock.groupFetchAllParticipating();
         const groups = Object.values(groupsMap).map((g) => ({ id: g.id, subject: g.subject }));
 
@@ -268,12 +277,18 @@ async function main(): Promise<void> {
         if (config.backfillGroupJid && !groups.some((g) => g.id === config.backfillGroupJid)) {
           logger.warn({ jid: config.backfillGroupJid }, 'backfill group not among joined groups');
         }
-      } catch (err) {
-        logger.warn({ err: (err as Error).message }, 'group resolution failed');
+      };
+      for (;;) {
+        try {
+          await resolveGroups();
+          break;
+        } catch (err) {
+          logger.warn({ err: (err as Error).message }, 'group resolution failed; trying again');
+        }
+        await new Promise((resolve) => setTimeout(resolve, GROUP_RETRY_MS));
+        // A newer connection does this now.
+        if (currentSock !== sock) return;
       }
-
-      // Open even if resolution failed — buffered messages then evaluate
-      // against the previous (or empty) whitelist, same as before this gate.
       whitelistGate.open();
 
       // Gap detection. Reports only — Phase 3 adds the catch-up traversal that

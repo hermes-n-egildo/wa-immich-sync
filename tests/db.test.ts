@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -28,6 +28,21 @@ describe('openDb', () => {
       expect(db.pragma('journal_mode', { simple: true })).toBe('wal');
       // synchronous: OFF=0, NORMAL=1, FULL=2, EXTRA=3.
       expect(db.pragma('synchronous', { simple: true })).toBe(2);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('makes an existing database private before SQLite creates files next to it', () => {
+    dir = mkdtempSync(join(tmpdir(), 'db-mode-'));
+    const path = join(dir, 'test.db');
+    writeFileSync(path, '');
+    chmodSync(path, 0o644);
+    const db = openDb(path);
+    try {
+      db.exec('CREATE TABLE t (x)');
+      const modes = ['', '-wal', '-shm'].map((s) => (statSync(path + s).mode & 0o777).toString(8));
+      expect(modes).toEqual(['600', '600', '600']);
     } finally {
       db.close();
     }
