@@ -255,24 +255,25 @@ daemon and scan the QR in its log. The dedup database and the outbox are not aff
 paired nothing new is received, and messages sent before that may never reach the new device, so
 upgrade at a quiet moment and check for missing photos afterwards.
 
-The old login files are left as they are. To go back, start the old version again; it uses them. Once
-the new version works, remove the old entry under WhatsApp → Linked devices and delete everything in
-`WA_AUTH_DIR` except `auth.db` and the `auth.db-wal` and `auth.db-shm` files next to it. The old files
-grant access to the linked account for as long as that entry exists.
+The old login files are kept, but only the user the daemon runs as can still read them. To go back,
+start the old version again as that user; it uses them. Once the new version works, remove the old
+entry under WhatsApp → Linked devices and delete everything in `WA_AUTH_DIR` except `auth.db` and
+the `auth.db-wal` and `auth.db-shm` files next to it. The old files grant access to the linked
+account for as long as that entry exists.
 
 Do not restore an older copy of `auth.db` once the daemon has connected again. WhatsApp's encryption
 keys move on with every message, so with an old copy it may be unable to read new media, and group
 members unable to read its messages. Any copy grants access to the account: store it as a credential.
 
 If the login data cannot be read or saved, the daemon does not connect, and WhatsApp keeps new
-messages for it. It then does not start; if it is already running, it keeps trying and uploading what
-it has, and the health check reports the lost link. If `auth.db` is damaged, stop the daemon, delete
-`auth.db`, `auth.db-wal` and `auth.db-shm`, and pair again.
+messages for it. It then does not start; if it is already running, it disconnects and keeps trying
+and uploading what it has, and the health check reports the lost link. If `auth.db` is damaged, stop
+the daemon, delete `auth.db`, `auth.db-wal` and `auth.db-shm`, and pair again.
 
 Files the daemon creates are readable only by the user it runs as, and at startup it removes other
 users' access to `WA_AUTH_DIR`, `OUTBOX_DIR` and the dedup database. It cannot do that for files that
 belong to another user, or on a mount without permissions; it then logs a warning and carries on.
-Other files from an earlier version keep their permissions.
+Files elsewhere from an earlier version keep their permissions.
 
 ## Scripts
 

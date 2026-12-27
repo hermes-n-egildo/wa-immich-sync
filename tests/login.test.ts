@@ -114,22 +114,15 @@ it('keeps files private where a default ACL overrides the umask', async ({ skip 
   ]);
 });
 
-it('reports login data it cannot save instead of crashing', async () => {
-  const errors = vi.spyOn(logger, 'error');
+it('does not quote keys it cannot read, which Baileys would log', async () => {
   const dir = newDir();
-  const sock = await start(dir);
-  const db = openDb(join(dir, 'auth.db'));
-  db.exec('ALTER TABLE creds RENAME TO unavailable');
-  sock.ev.emit('creds.update', {});
-  await expect.poll(() => errors.mock.calls.length).toBe(1);
-  expect(errors.mock.calls[0]![1]).toMatch(/^could not save the WhatsApp login data/);
-
-  // The next update makes up for it.
-  db.exec('ALTER TABLE unavailable RENAME TO creds; DELETE FROM creds');
-  sock.ev.emit('creds.update', {});
-  expect(db.prepare('SELECT COUNT(*) AS n FROM creds').get()).toEqual({ n: 1 });
-  expect(errors).toHaveBeenCalledTimes(1);
-  db.close();
+  await start(dir);
+  const { keys } = auth();
+  await keys.set({ 'sender-key': { a: Buffer.from('secret') } });
+  openDb(join(dir, 'auth.db')).exec(`UPDATE signal_keys SET value = 'c2VjcmV0"}'`).close();
+  const err = await Promise.resolve(keys.get('sender-key', ['a'])).catch((e: unknown) => e);
+  expect(err).toMatchObject({ message: expect.stringMatching(/^cannot read WhatsApp keys \(sender-key\) from .*auth\.db \(SyntaxError\)$/) });
+  expect(inspect(err, { depth: null, showHidden: true })).not.toContain('c2V');
 });
 
 it.each([
@@ -207,6 +200,42 @@ describe('reconnecting', () => {
     writeFileSync(path, good);
     await expect.poll(() => vi.getTimerCount()).toBe(1);
     vi.advanceTimersByTime(20_000);
+    await expect.poll(() => sockets().calls.length).toBe(2);
+    expect(auth().creds.registrationId).toBe(id);
+  });
+
+  it('disconnects when the login data cannot be saved, until it can be again', async () => {
+    const actual = await vi.importActual<typeof import('@whiskeysockets/baileys')>('@whiskeysockets/baileys');
+    const server = await silentWaServer();
+    vi.mocked(makeWASocket).mockImplementationOnce((config) =>
+      actual.default({ ...config, waWebSocketUrl: server.url, logger }),
+    );
+    const errors = vi.spyOn(logger, 'error');
+    const dir = newDir();
+    const id = await pair(dir);
+    await start(dir);
+    const sock = sockets().results.at(-1)!.value as ReturnType<typeof makeWASocket>;
+    await expect.poll(() => sock.ws.isOpen).toBe(true);
+
+    const db = openDb(join(dir, 'auth.db'));
+    db.exec(`CREATE TRIGGER full BEFORE INSERT ON creds BEGIN SELECT RAISE(ABORT, 'full'); END`);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const closed = new Promise<void>((resolve) => {
+      sock.ev.on('connection.update', ({ connection }) => void (connection === 'close' && resolve()));
+    });
+    sock.ev.emit('creds.update', {});
+    await expect.poll(() => sock.ws.isOpen).toBe(false);
+    server.close(); // it does not answer the goodbye
+    await closed;
+    expect(errors.mock.calls.map(([, text]) => text)).toEqual([expect.stringMatching(/^could not save the WhatsApp login data/)]);
+    await expect.poll(() => vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(5_000);
+    await expect.poll(() => errors.mock.calls.length).toBe(2);
+    expect(sockets().calls).toHaveLength(1);
+
+    db.exec('DROP TRIGGER full').close();
+    await expect.poll(() => vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(10_000);
     await expect.poll(() => sockets().calls.length).toBe(2);
     expect(auth().creds.registrationId).toBe(id);
   });
