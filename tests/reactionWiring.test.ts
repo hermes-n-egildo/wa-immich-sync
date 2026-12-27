@@ -121,6 +121,19 @@ it('captures but does not react when a rename overtakes the lookup', async () =>
   db.close();
 });
 
+it('stops reacting, but not capturing, after the login data failed', async () => {
+  const opts = await boot();
+  const sock = fakeSock();
+  await opts.onReady(sock);
+  opts.onLoginFailure!();
+  await opts.onMessage(sock, photo('A1'));
+  await settle();
+  expect(sock.relayMessage).not.toHaveBeenCalled();
+  const db = new Database(join(dir, 'synced.db'), { readonly: true });
+  expect(db.prepare('SELECT COUNT(*) AS n FROM outbox').get()).toEqual({ n: 1 });
+  db.close();
+});
+
 it('still captures when reactions cannot start', async () => {
   const blocked = new Database(join(dir, 'synced.db'));
   blocked.exec('CREATE TABLE reaction_queue_due (x)'); // the name its index needs

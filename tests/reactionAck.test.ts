@@ -16,7 +16,7 @@ afterEach(() => {
   for (const fn of cleanups.splice(0).reverse()) fn();
 });
 
-async function connect(): Promise<WASocket> {
+async function connect(onOutgoing?: (message: object) => void): Promise<WASocket> {
   const store = new Map<string, unknown>();
   const server = await silentWaServer();
   cleanups.push(server.close);
@@ -39,6 +39,10 @@ async function connect(): Promise<WASocket> {
     cachedGroupMetadata: async () =>
       ({ id: GROUP, subject: 'g', owner: undefined, addressingMode: 'lid', participants: [{ id: ME.lid }] }) as never,
     defaultQueryTimeoutMs: 2_000,
+    patchMessageBeforeSending: (m) => {
+      onOutgoing?.(m);
+      return m;
+    },
     logger: pino({ level: 'silent' }),
   });
   cleanups.push(() => sock.end(undefined));
@@ -69,6 +73,16 @@ const ack = (sock: WASocket, id: string, extra = {}, content?: object[]) =>
     attrs: { id, from: GROUP, class: 'message', ...extra },
     content,
   });
+
+it('hands the reaction itself to the hook for outgoing messages', async () => {
+  // The reactor recognises a first send by it.
+  const seen: unknown[] = [];
+  const sock = await connect((m) => seen.push((m as typeof message).reactionMessage));
+  const { state } = react(sock);
+  await expect.poll(() => state.written).toBe(true);
+  expect(seen.length).toBeGreaterThan(0);
+  for (const reaction of seen) expect(reaction).toBe(message.reactionMessage);
+});
 
 it('resolves only when the server accepts the reaction', async () => {
   const sock = await connect();

@@ -21,7 +21,7 @@ function setup(entries = ['Family']) {
       onRenamed,
       retryBaseMs: 5,
     });
-  return { ws, rename: (id: string, subject: string) => ws.emit('CB:notification', renameNotice(id, subject)), fetch, onResolved, onRenamed, logger, watch };
+  return { ws, rename: (id: string, subject: string, t?: number) => ws.emit('CB:notification', renameNotice(id, subject, t)), fetch, onResolved, onRenamed, logger, watch };
 }
 const pause = () => new Promise((resolve) => setTimeout(resolve, 60));
 
@@ -81,4 +81,22 @@ it('honours a rename that arrives before the answer to the lookup', async () => 
 
   s.rename(FAMILY.id, 'Family');
   expect(s.onRenamed).toHaveBeenLastCalledWith([{ jid: FAMILY.id, name: 'Family' }]);
+});
+
+it('ignores a rename that is older than the name it already knows', async () => {
+  const s = setup();
+  await s.watch();
+  s.rename(FAMILY.id, 'Strangers', 2_000);
+  s.rename(FAMILY.id, 'Family', 1_999); // caught up late
+  expect(s.onRenamed).toHaveBeenLastCalledWith([]);
+
+  // The answer to the lookup knows better than an old rename that came first.
+  const later = setup();
+  later.fetch.mockImplementationOnce(async () => {
+    later.rename(FAMILY.id, 'Strangers', 1_000);
+    return { [FAMILY.id]: { ...FAMILY, subjectTime: 1_500 } };
+  });
+  await later.watch();
+  expect(later.onResolved).toHaveBeenCalledOnce();
+  expect(later.onRenamed).not.toHaveBeenCalled();
 });

@@ -292,6 +292,7 @@ async function main(): Promise<void> {
     // the next keepalive.
     onFrame: noteWaActivity,
     updateOutgoing: reactor?.updateOutgoing,
+    onLoginFailure: reactor?.pause,
     onMessage: async (sock, m) => {
       noteWaActivity();
       const jid = m.key?.remoteJid ?? '';

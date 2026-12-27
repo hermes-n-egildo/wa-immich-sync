@@ -352,7 +352,8 @@ describe('progress reactions', () => {
     });
     s.capture('N0');
     await expect.poll(() => n).toBeGreaterThanOrEqual(20);
-    expect(wa.sent().indexOf('RETRY⏳', 1)).toBeLessThan(3);
+    expect(wa.sent()[0]).toBe('RETRY⏳');
+    expect(wa.sent().slice(1, 3)).toContain('RETRY⏳');
   });
 
   it('sends stored instead when a device asks for an outdated captured reaction again', () => {
@@ -377,6 +378,67 @@ describe('progress reactions', () => {
     // Never in the way of a send, not even without a database.
     s.db.close();
     expect(s.reactor.updateOutgoing(message('⏳'))).toEqual(message('⏳'));
+  });
+
+  it('sends and records captured, then stored, when the upload finishes while captured is prepared', async () => {
+    const s = setup();
+    const wa = fakeSock();
+    const wire: unknown[] = [];
+    let prepared!: () => void;
+    const preparing = new Promise<void>((resolve) => (prepared = resolve));
+    let first: { reactionMessage: object } | undefined;
+    wa.relayMessage.mockImplementation(async (_jid, message) => {
+      if (!first) await preparing;
+      first ??= message as never;
+      // Baileys calls this for a first send too.
+      wire.push(s.reactor.updateOutgoing(message as never).reactionMessage!.text);
+    });
+    s.reactor.connect(wa.sock, [G]);
+    s.capture();
+    await settle();
+    s.sync();
+    prepared();
+    await settle();
+    expect(wire).toEqual(['⏳', '✅']);
+    expect(s.logger.info.mock.calls.map(([about]) => (about as { stage: string }).stage)).toEqual(['captured', 'stored']);
+    // A member's device asking for that first one again is another matter.
+    expect(s.reactor.updateOutgoing(first!).reactionMessage!.text).toBe('✅');
+  });
+
+  it('pauses for an hour after the login data failed, also on new connections', async () => {
+    const s = setup();
+    const wa = fakeSock();
+    s.reactor.pause();
+    s.reactor.connect(wa.sock, [G]);
+    s.capture();
+    s.clock.at += 59 * 60_000;
+    await settle();
+    expect(wa.sent()).toEqual([]);
+    s.clock.at += 60_000;
+    await settle();
+    expect(wa.sent()).toEqual(['A1⏳']);
+  });
+
+  it('makes failed reactions due again in steps on a new connection', async () => {
+    const s = setup({ intervalMs: DAY });
+    for (let i = 0; i < 1_800; i++) s.capture(`A${i}`);
+    s.db.prepare('UPDATE reaction_queue SET attempts = 3, next_try_at = ?').run(s.clock.at + DAY / 24);
+    const waiting = () =>
+      (s.db.prepare('SELECT COUNT(*) AS n FROM reaction_queue WHERE attempts > 0').get() as { n: number }).n;
+    const wa = fakeSock();
+    wa.relayMessage.mockReturnValue(new Promise(() => {}));
+    const left = [];
+    const tidy = vi.spyOn(s.store, 'tidy');
+    s.reactor.connect(wa.sock, [G]);
+    s.reactor.connect(wa.sock, [G]); // replaced during the first cleanup
+    while (waiting() > 0 && left.length < 100) {
+      left.push(waiting());
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    expect(waiting()).toBe(0);
+    expect(left.length).toBeGreaterThanOrEqual(2);
+    await settle();
+    expect(tidy).toHaveBeenCalledTimes(1 + 4); // the first cleanup stopped after one step
   });
 
   it('shows stored without waiting when captured fails after the upload finished', async () => {
@@ -554,7 +616,7 @@ describe('progress reactions', () => {
   });
 
   it('wakes finished uploads all through a long queue', async () => {
-    const s = setup();
+    const s = setup({ intervalMs: DAY });
     for (let i = 0; i < 1_200; i++) s.capture(`A${i}`);
     s.db.exec('UPDATE reaction_queue SET next_try_at = NULL');
     s.outbox.markSyncedAndRemove(s.outbox.due(Date.now(), 2_000).at(-1)!, 'asset', 'created');
