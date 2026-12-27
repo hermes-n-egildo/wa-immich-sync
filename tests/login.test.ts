@@ -1,6 +1,7 @@
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
+import { deflateSync } from 'node:zlib';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { inspect } from 'node:util';
@@ -8,8 +9,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import makeWASocket, {
   addTransactionCapability,
   DEFAULT_CONNECTION_CONFIG,
+  getNextPreKeys,
   initAuthCreds,
   proto,
+  useSqliteAuthState,
   type AuthenticationState,
 } from '@whiskeysockets/baileys';
 import Database from 'better-sqlite3';
@@ -51,7 +54,7 @@ const start = (authDir: string, onMessage: WaClientOptions['onMessage'] = () => 
 
 /** Save the login data of a linked device, as pairing does. */
 async function pair(dir: string): Promise<number> {
-  const { state, saveCreds, close } = await openLogin(dir, logger);
+  const { state, saveCreds, close } = await useSqliteAuthState({ dbPath: join(dir, 'auth.db') });
   state.creds.me = { id: '15550000001:2@s.whatsapp.net', lid: '900000000001:2@lid' };
   state.creds.account = proto.ADVSignedDeviceIdentity.create({
     details: Buffer.alloc(8, 1),
@@ -80,17 +83,16 @@ it('keeps the login across restarts', async () => {
 
 it('makes saved login data survive a power loss', async () => {
   const pragma = vi.spyOn(Database.prototype, 'pragma');
-  const { close } = await openLogin(newDir(), logger);
+  await openLogin(newDir(), logger, () => {});
   const database = pragma.mock.contexts[0] as Database.Database;
   expect(database.pragma('synchronous', { simple: true })).toBe(2); // FULL
-  close();
 });
 
 it('keeps login data private, also what an earlier version left readable', async () => {
   const dir = join(newDir(), 'auth');
   mkdirSync(dir);
   writeFileSync(join(dir, 'creds.json'), '{}');
-  writeFileSync(join(dir, 'auth.db'), '');
+  await pair(dir);
   expect([mode(dir), mode(join(dir, 'auth.db'))]).toEqual([0o755, 0o644]);
   await start(dir);
   expect(readdirSync(dir).sort()).toEqual(['auth.db', 'auth.db-shm', 'auth.db-wal', 'creds.json']);
@@ -114,18 +116,21 @@ it('keeps files private where a default ACL overrides the umask', async ({ skip 
   ]);
 });
 
-it('does not quote keys it cannot read, which Baileys would log', async () => {
+it('ignores a damaged key without quoting it, so that Baileys asks for a new one', async () => {
+  const errors = vi.spyOn(logger, 'error');
   const dir = newDir();
-  await start(dir);
+  const sock = await start(dir);
   const { keys } = auth();
-  await keys.set({ 'sender-key': { a: Buffer.from('secret') } });
-  openDb(join(dir, 'auth.db')).exec(`UPDATE signal_keys SET value = 'c2VjcmV0"}'`).close();
-  const err = await Promise.resolve(keys.get('sender-key', ['a'])).catch((e: unknown) => e);
-  expect(err).toMatchObject({ message: expect.stringMatching(/^cannot read WhatsApp keys \(sender-key\) from .*auth\.db \(SyntaxError\)$/) });
-  expect(inspect(err, { depth: null, showHidden: true })).not.toContain('c2V');
+  await keys.set({ 'sender-key': { a: Buffer.from('secret'), b: Buffer.from('good') } });
+  openDb(join(dir, 'auth.db')).exec(`UPDATE signal_keys SET value = 'c2VjcmV0"}' WHERE id = 'a'`).close();
+  expect(await keys.get('sender-key', ['a', 'b'])).toEqual({ b: Buffer.from('good') });
+  expect(errors.mock.calls).toEqual([[{ type: 'sender-key' }, 'ignoring a damaged WhatsApp key']]);
+  expect(sock.end).not.toHaveBeenCalled();
 });
 
 it.each([
+  { damage: 'is empty', content: '' },
+  { damage: 'holds no credentials', sql: 'DELETE FROM creds' },
   { damage: 'is not a database', content: 'c2VjcmV0'.repeat(200) },
   { damage: 'holds credentials cut short', sql: `UPDATE creds SET value = '{"noiseKey":"c2VjcmV0'` },
   { damage: 'holds no usable credentials', sql: `UPDATE creds SET value = 'null'` },
@@ -133,7 +138,7 @@ it.each([
   const dir = newDir();
   const path = join(dir, 'auth.db');
   await pair(dir);
-  if (content) writeFileSync(path, content);
+  if (content !== undefined) writeFileSync(path, content);
   if (sql) openDb(path).exec(sql).close();
   const before = readFileSync(path);
   const err = await start(dir).catch((e: unknown) => e);
@@ -141,7 +146,38 @@ it.each([
   // Everything a logger could print: message, stack, cause and other fields.
   expect(inspect(err, { depth: null, showHidden: true })).not.toContain('c2V');
   expect(makeWASocket).not.toHaveBeenCalled();
-  expect(readFileSync(path)).toEqual(before);
+  if (content !== '') expect(readFileSync(path)).toEqual(before);
+  await expect(start(dir)).rejects.toThrow('cannot open');
+});
+
+it('can start after a first start that could not create the login data', async () => {
+  const dir = newDir();
+  vi.spyOn(Database.prototype, 'pragma').mockImplementationOnce(() => {
+    throw Object.assign(new Error(), { code: 'SQLITE_FULL' });
+  });
+  await expect(start(dir)).rejects.toThrow('SQLITE_FULL');
+  await start(dir);
+  expect(makeWASocket).toHaveBeenCalledTimes(1);
+});
+
+it('does not offer pre-keys that were lost because the process stopped while making them', async () => {
+  const dir = newDir();
+  await start(dir);
+  const { creds, keys } = auth();
+  const { update } = await getNextPreKeys({ creds, keys: { ...keys, set: () => {} } }, 5);
+  creds.nextPreKeyId = update.nextPreKeyId!; // saved first
+  sockets().results[0]!.value.ev.emit('creds.update', {});
+
+  await start(dir);
+  expect(auth().creds.nextPreKeyId).toBe(6);
+  const next = await getNextPreKeys(auth() as Parameters<typeof getNextPreKeys>[0], 5);
+  expect(Object.keys(next.preKeys)).toEqual(['6', '7', '8', '9', '10']);
+
+  // Those are complete, so they are offered again until WhatsApp has them.
+  auth().creds.nextPreKeyId = next.update.nextPreKeyId!;
+  sockets().results[1]!.value.ev.emit('creds.update', {});
+  await start(dir);
+  expect(auth().creds).toMatchObject({ firstUnuploadedPreKeyId: 6, nextPreKeyId: 11 });
 });
 
 // Root ignores permissions.
@@ -187,9 +223,8 @@ describe('reconnecting', () => {
     const errors = vi.spyOn(logger, 'error');
     const { dir, id, drop } = await connected();
     drop();
-    const path = join(dir, 'auth.db');
-    const good = readFileSync(path);
-    writeFileSync(path, 'damaged'.repeat(200));
+    const db = openDb(join(dir, 'auth.db'));
+    db.exec('ALTER TABLE creds RENAME TO unavailable; CREATE TABLE creds (key, value)');
     for (const failures of [1, 2]) {
       await expect.poll(() => vi.getTimerCount()).toBe(1);
       vi.advanceTimersByTime(10_000);
@@ -197,11 +232,43 @@ describe('reconnecting', () => {
     }
     expect(sockets().calls).toHaveLength(1);
 
-    writeFileSync(path, good);
+    db.exec('DROP TABLE creds; ALTER TABLE unavailable RENAME TO creds').close();
     await expect.poll(() => vi.getTimerCount()).toBe(1);
     vi.advanceTimersByTime(20_000);
     await expect.poll(() => sockets().calls.length).toBe(2);
     expect(auth().creds.registrationId).toBe(id);
+  });
+
+  it.each([
+    {
+      what: 'saved',
+      fault: `CREATE TRIGGER IF NOT EXISTS full BEFORE INSERT ON signal_keys BEGIN SELECT RAISE(ABORT, 'full'); END`,
+      use: () => auth().keys.set({ session: { '1.0': Buffer.of(1) } }),
+    },
+    { what: 'read', fault: 'DROP TABLE signal_keys', use: () => auth().keys.get('session', ['1.0']) },
+  ])('disconnects when keys cannot be $what, and waits longer each time', async ({ fault, use }) => {
+    const dir = newDir();
+    await pair(dir);
+    const attempts: number[] = [];
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    await startWaClient({
+      authDir: dir,
+      syncFullHistory: false,
+      logger,
+      onMessage: () => {},
+      onReconnectScheduled: ({ attempt }) => void attempts.push(attempt),
+    });
+    for (const connection of [1, 2, 3]) {
+      await expect.poll(() => sockets().results.length).toBe(connection);
+      const { ev, end } = sockets().results.at(-1)!.value as Awaited<ReturnType<typeof start>>;
+      ev.emit('connection.update', { connection: 'open' });
+      openDb(join(dir, 'auth.db')).exec(fault).close();
+      for (const _ of [1, 2]) await expect(use()).rejects.toThrow(/^cannot read or save .* \(SQLITE_\w+\)$/);
+      expect(end).toHaveBeenCalledTimes(1);
+      ev.emit('connection.update', { connection: 'close' });
+      vi.advanceTimersByTime(20_000);
+    }
+    expect(attempts).toEqual([1, 2, 3]);
   });
 
   it('disconnects when the login data cannot be saved, until it can be again', async () => {
@@ -227,7 +294,7 @@ describe('reconnecting', () => {
     await expect.poll(() => sock.ws.isOpen).toBe(false);
     server.close(); // it does not answer the goodbye
     await closed;
-    expect(errors.mock.calls.map(([, text]) => text)).toEqual([expect.stringMatching(/^could not save the WhatsApp login data/)]);
+    expect(errors.mock.calls.map(([, text]) => text)).toEqual([expect.stringMatching(/^disconnecting from WhatsApp until its login data/)]);
     await expect.poll(() => vi.getTimerCount()).toBe(1);
     vi.advanceTimersByTime(5_000);
     await expect.poll(() => errors.mock.calls.length).toBe(2);
@@ -304,14 +371,68 @@ describe('reconnecting', () => {
     await expect.poll(() => received).toEqual([['LATE', 'photo']]);
   });
 
-  it('refuses keys from the old connection, which could be older than the new ones', async () => {
+  it('ignores keys from the old connection, which could be older than the new ones', async () => {
     const { keys, drop } = await connected();
-    await keys.set({ session: { '1.0': Buffer.of(1) } });
     drop();
+    await keys.set({ session: { '1.0': Buffer.of(1) } }); // still in use
     vi.advanceTimersByTime(5_000);
     await expect.poll(() => sockets().calls.length).toBe(2);
+    expect(await auth().keys.get('session', ['1.0'])).toEqual({ '1.0': Buffer.of(1) });
     await auth().keys.set({ session: { '1.0': Buffer.of(2) } });
-    await expect(keys.set({ session: { '1.0': Buffer.of(1) } })).rejects.toThrow('not open');
+    await keys.set({ session: { '1.0': Buffer.of(1) } });
     expect(await auth().keys.get('session', ['1.0'])).toEqual({ '1.0': Buffer.of(2) });
+  });
+
+  it('processes history that finished downloading after the connection was replaced', async () => {
+    const actual = await vi.importActual<typeof import('@whiskeysockets/baileys')>('@whiskeysockets/baileys');
+    const server = await silentWaServer();
+    vi.mocked(makeWASocket).mockImplementationOnce((config) =>
+      actual.default({ ...config, waWebSocketUrl: server.url, logger }),
+    );
+    const dir = newDir();
+    await pair(dir);
+    const received: unknown[] = [];
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    await startWaClient({
+      authDir: dir,
+      syncFullHistory: true,
+      logger,
+      onMessage: () => {},
+      onHistory: (_, messages) => void received.push(...messages.map(({ key }) => key.id)),
+    });
+    const sock = sockets().results.at(-1)!.value as ReturnType<typeof makeWASocket>;
+    await expect.poll(() => sock.ws.isOpen).toBe(true);
+    server.close();
+    // Baileys has timers of its own.
+    await expect.poll(() => (vi.advanceTimersByTime(1_000), sockets().calls.length)).toBe(2);
+
+    // The chats carry tokens that Baileys stores before it hands over the messages.
+    const group = '120363000000000000@g.us';
+    const token = { tcToken: Buffer.of(1), tcTokenTimestamp: 1_700_000_000 };
+    const history = proto.HistorySync.encode({
+      syncType: proto.HistorySync.HistorySyncType.RECENT,
+      phoneNumberToLidMappings: [{ pnJid: '15550000003@s.whatsapp.net', lidJid: '900000000003@lid' }],
+      conversations: [
+        { id: '900000000002@lid', ...token },
+        { id: '15550000003@s.whatsapp.net', ...token },
+        { id: group, messages: [{ message: { key: { remoteJid: group, id: 'OLD' }, message: { imageMessage: {} } } }] },
+      ],
+    }).finish();
+    await sock.upsertMessage(
+      proto.WebMessageInfo.fromObject({
+        key: { remoteJid: '15550000001@s.whatsapp.net', fromMe: true, id: 'H' },
+        message: {
+          protocolMessage: {
+            type: proto.Message.ProtocolMessage.Type.HISTORY_SYNC_NOTIFICATION,
+            historySyncNotification: {
+              syncType: proto.HistorySync.HistorySyncType.RECENT,
+              initialHistBootstrapInlinePayload: deflateSync(history),
+            },
+          },
+        },
+      }) as Parameters<typeof sock.upsertMessage>[0],
+      'append',
+    );
+    await expect.poll(() => (vi.advanceTimersByTime(1_000), received)).toEqual(['OLD']);
   });
 });
