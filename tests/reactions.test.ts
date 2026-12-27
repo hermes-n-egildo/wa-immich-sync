@@ -303,6 +303,7 @@ describe('progress reactions', () => {
 
     // The late failure must not make the new connection send anything again.
     fail(new Error('Connection Closed'));
+    await settle();
     s.clock.at += DAY;
     await settle();
     expect(wa.sent()).toHaveLength(2);
