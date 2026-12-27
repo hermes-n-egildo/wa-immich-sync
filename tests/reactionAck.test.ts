@@ -4,7 +4,10 @@ import pino from 'pino';
 import { relayAndConfirm } from '../src/sync/reactions.ts';
 import { silentWaServer } from './helpers/silentWaServer.ts';
 
-/** Checks relayAndConfirm against the real library, whose ack event is not documented. */
+/**
+ * Checks relayAndConfirm against the real library's sending code. The server's
+ * answers are injected as the event Baileys turns them into, not received.
+ */
 
 const GROUP = '120363000000000000@g.us';
 const ME = { id: '15550000001:2@s.whatsapp.net', lid: '900000000001:2@lid' };
@@ -92,6 +95,9 @@ it.each([
 it('rejects when the server never answers, and stops listening', async () => {
   const sock = await connect();
   const before = sock.ws.listenerCount('CB:ack,class:message');
+  // These events are not documented. Baileys relying on them itself shows they still exist.
+  expect(before).toBeGreaterThan(0);
+  expect(sock.ws.listenerCount('CB:notification')).toBeGreaterThan(0);
   await expect(react(sock, 50).done).rejects.toThrow('did not confirm');
   expect(sock.ws.listenerCount('CB:ack,class:message')).toBe(before);
 });

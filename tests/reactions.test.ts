@@ -68,8 +68,8 @@ function setup(
     });
     reactor.track(`${jid}:${id}`, key(id, jid));
   };
-  const sync = (id = 'A1') => {
-    const row = outbox.due(Date.now(), 100).find((r) => r.messageId === `${G}:${id}`)!;
+  const sync = (id = 'A1', jid = G) => {
+    const row = outbox.due(Date.now(), 100).find((r) => r.messageId === `${jid}:${id}`)!;
     outbox.markSyncedAndRemove(row, 'asset', 'created');
     reactor.stored(row.messageId);
   };
@@ -358,6 +358,8 @@ describe('progress reactions', () => {
   it('sends stored instead when a device asks for an outdated captured reaction again', () => {
     const s = setup();
     const message = (text: string, id = 'A1') => ({ reactionMessage: { key: key(id), text, senderTimestampMs: 5 } });
+    const wa = fakeSock();
+    s.reactor.connect(wa.sock, [G]);
     s.capture();
     s.capture('A2');
     expect(s.reactor.updateOutgoing(message('⏳'))).toEqual(message('⏳'));
@@ -365,6 +367,13 @@ describe('progress reactions', () => {
     expect(s.reactor.updateOutgoing(message('⏳'))).toEqual(message('✅'));
     expect(s.reactor.updateOutgoing(message('⏳', 'A2'))).toEqual(message('⏳', 'A2'));
     for (const other of [message('✅'), { conversation: 'summary' }]) expect(s.reactor.updateOutgoing(other)).toBe(other);
+    // Only where reactions may be sent now: the group may be off the whitelist.
+    s.reactor.setGroups(wa.sock, ['other@g.us']);
+    expect(s.reactor.updateOutgoing(message('⏳'))).toEqual(message('⏳'));
+    s.reactor.setGroups(wa.sock, [G]);
+    wa.ws.isOpen = false;
+    expect(s.reactor.updateOutgoing(message('⏳'))).toEqual(message('⏳'));
+    wa.ws.isOpen = true;
     // Never in the way of a send, not even without a database.
     s.db.close();
     expect(s.reactor.updateOutgoing(message('⏳'))).toEqual(message('⏳'));
@@ -386,6 +395,7 @@ describe('progress reactions', () => {
 
   it('leaves captured in place when stored is not shown', () => {
     const s = setup({ emojis: { captured: '⏳' } });
+    s.reactor.connect(fakeSock().sock, [G]);
     s.capture();
     s.sync();
     const message = { reactionMessage: { key: key(), text: '⏳' } };
@@ -421,16 +431,20 @@ describe('progress reactions', () => {
     const s = setup({ emojis: { captured: '⏳' } });
     s.reactor.connect(fakeSock().sock, []);
     s.capture('A1');
-    s.capture('A2', 'other@g.us'); // not uploaded, and left alone by next() below
+    // In another group, so left alone by next() below. A2 is not uploaded, A3 is.
+    s.capture('A2', 'other@g.us');
+    s.capture('A3', 'other@g.us');
     s.clock.at += 7 * DAY + 1000;
     vi.spyOn(Date, 'now').mockReturnValue(s.clock.at); // the outbox records when the upload finished
     s.sync('A1');
+    s.sync('A3', 'other@g.us');
     vi.mocked(Date.now).mockRestore();
-    const tidy = vi.spyOn(s.store, 'tidy').mockImplementation(() => {});
+    const tidy = vi.spyOn(s.store, 'tidy').mockReturnValue(null);
     s.reactor.stop();
+    expect(s.store.next(s.clock.at, [G])).toBe('tidied');
     expect(s.store.next(s.clock.at, [G])).toBeNull();
     tidy.mockRestore();
-    expect(s.owed()).toEqual(['A2']);
+    expect(s.owed()).toEqual(['A2', 'A3']);
     s.store.tidy(s.clock.at);
     expect(s.owed()).toEqual([]);
   });
@@ -442,7 +456,7 @@ describe('progress reactions', () => {
     s.reactor.connect(wa.sock, [G]);
     s.capture();
     await settle();
-    vi.spyOn(s.store, 'tidy').mockImplementationOnce(() => {}); // the hourly one
+    vi.spyOn(s.store, 'tidy').mockReturnValueOnce(null); // the hourly one
     s.clock.at += 7 * DAY + 1000;
     await settle();
     s.reactor.connect(wa.sock, [G]);
@@ -459,6 +473,8 @@ describe('progress reactions', () => {
   it('never reads the whole sync history to clean up', () => {
     const s = setup();
     const prepare = vi.spyOn(s.db, 'prepare');
+    s.capture(); // an empty queue needs no cleanup
+    prepare.mockClear();
     s.store.tidy(s.clock.at);
     const statements = prepare.mock.calls.map(([sql]) => sql);
     prepare.mockRestore();
@@ -466,7 +482,8 @@ describe('progress reactions', () => {
       (sql) => s.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...Array(sql.split('?').length - 1).fill(0)) as { detail: string }[],
     );
     expect(plan.some(({ detail }) => detail.startsWith('SEARCH s '))).toBe(true);
-    expect(plan.filter(({ detail }) => /^SCAN (?!reaction_queue)/.test(detail))).toEqual([]);
+    // Nor the whole queue: only the rows of this step.
+    expect(plan.filter(({ detail }) => /^SCAN (?!\(subquery)/.test(detail))).toEqual([]);
   });
 
   it('shows nothing once the seven days are over, even between cleanups', async () => {
@@ -477,7 +494,7 @@ describe('progress reactions', () => {
     s.sync();
     await settle();
     s.clock.at += 7 * DAY + 1000;
-    vi.spyOn(s.store, 'tidy').mockImplementationOnce(() => {}); // the hourly one
+    vi.spyOn(s.store, 'tidy').mockReturnValueOnce(null); // the hourly one
     s.reactor.setGroups(wa.sock, [G]);
     await settle();
     expect(wa.sent()).toEqual([]);
@@ -498,6 +515,7 @@ describe('progress reactions', () => {
     const store = new ReactionStore(before.db, emojis);
     const single = [vi.spyOn(store, 'remove'), vi.spyOn(store, 'awaitStored')];
     const tidy = vi.spyOn(store, 'tidy');
+    expect(store.next(before.clock.at, [G])).toBe('tidied');
     expect(store.next(before.clock.at, [G])).toBeNull();
     expect(tidy).toHaveBeenCalledTimes(1);
     for (const spy of single) expect(spy).not.toHaveBeenCalled();
@@ -509,6 +527,41 @@ describe('progress reactions', () => {
       expect(store.next(before.clock.at, [G])).toBeNull();
       expect(tidy).toHaveBeenCalledTimes(1);
     }
+  });
+
+  it.each(['on connect', 'when it comes across them'])('cleans up a long queue in steps, letting other work go first: %s', async (when) => {
+    const s = setup({ intervalMs: DAY });
+    s.db.transaction(() => {
+      for (let i = 0; i < 2_600; i++) s.store.add(`${G}:A${i}`, key(`A${i}`), s.clock.at); // all dropped
+    })();
+    const wa = fakeSock();
+    if (when !== 'on connect') {
+      s.reactor.connect(wa.sock, []);
+      vi.spyOn(s.store, 'tidy').mockReturnValueOnce(null);
+    }
+    const left: number[] = [];
+    s.reactor.connect(wa.sock, [G]);
+    while (s.owed().length > 0 && left.length < 100) {
+      left.push(s.owed().length);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    expect(new Set(left).size).toBeGreaterThanOrEqual(3);
+    expect(wa.sent()).toEqual([]);
+    // What it woke or left behind is still sent.
+    s.capture('NEW');
+    await settle();
+    expect(wa.sent()).toEqual(['NEW⏳']);
+  });
+
+  it('wakes finished uploads all through a long queue', async () => {
+    const s = setup();
+    for (let i = 0; i < 1_200; i++) s.capture(`A${i}`);
+    s.db.exec('UPDATE reaction_queue SET next_try_at = NULL');
+    s.outbox.markSyncedAndRemove(s.outbox.due(Date.now(), 2_000).at(-1)!, 'asset', 'created');
+    const wa = fakeSock();
+    s.reactor.connect(wa.sock, [G]);
+    await expect.poll(() => wa.sent()).toHaveLength(1);
+    expect(wa.sent()[0]).toContain('✅');
   });
 
   it('finishes after the process stops and the database file is reopened', async () => {
