@@ -61,3 +61,10 @@ it('matches again when a group is renamed, and only then', async () => {
   expect(s.onRenamed.mock.lastCall![0]).toHaveLength(2);
   expect(s.fetch).toHaveBeenCalledTimes(1);
 });
+
+it('leaves a group that only starts to match later for the next connection', async () => {
+  const s = setup();
+  await s.watch();
+  s.ev.emit('groups.update', [{ id: WORK.id, subject: 'Family' }]);
+  expect(s.onRenamed).toHaveBeenLastCalledWith([{ jid: FAMILY.id, name: 'Family' }]);
+});

@@ -60,10 +60,11 @@ function react(sock: WASocket, timeoutMs?: number) {
   return { done, state };
 }
 
-const ack = (sock: WASocket, id: string, extra = {}) =>
+const ack = (sock: WASocket, id: string, extra = {}, content?: object[]) =>
   sock.ws.emit('CB:ack,class:message', {
     tag: 'ack',
     attrs: { id, from: GROUP, class: 'message', ...extra },
+    content,
   });
 
 it('resolves only when the server accepts the reaction', async () => {
@@ -77,11 +78,14 @@ it('resolves only when the server accepts the reaction', async () => {
   await done;
 });
 
-it('rejects when the server refuses it', async () => {
+it.each([
+  ['an attribute', { error: '479' }, undefined],
+  ['a child', {}, [{ tag: 'error', attrs: { code: '479' } }]],
+])('rejects when the server refuses it with %s', async (_form, attrs, content) => {
   const sock = await connect();
   const { done, state } = react(sock);
   await expect.poll(() => state.written).toBe(true);
-  ack(sock, state.id, { error: '479' });
+  ack(sock, state.id, attrs, content);
   await expect(done).rejects.toThrow('refused the message (479)');
 });
 

@@ -13,7 +13,10 @@ export interface WhitelistWatchOptions {
   logger: { warn: (...a: unknown[]) => void };
   /** The groups were looked up on this connection. */
   onResolved: (resolved: GroupConfig[], groups: GroupInfo[]) => void;
-  /** A group was renamed since, so an entry may match differently. */
+  /**
+   * A group was renamed since. Lists the groups from onResolved that match now.
+   * One that only starts to match is left for the next connection.
+   */
   onRenamed: (resolved: GroupConfig[]) => void;
   retryBaseMs?: number;
 }
@@ -29,6 +32,7 @@ const RETRY_MAX_MS = 5 * 60_000;
 export async function watchWhitelist(opts: WhitelistWatchOptions): Promise<void> {
   const { sock, entries, logger } = opts;
   let names: Map<string, string> | null = null;
+  let matched = new Set<string>();
 
   // Compared with the known name, not acted on blindly: Baileys also emits this
   // event for every group on each lookup.
@@ -42,7 +46,7 @@ export async function watchWhitelist(opts: WhitelistWatchOptions): Promise<void>
     }
     if (!renamed) return;
     const groups = [...names].map(([id, subject]) => ({ id, subject }));
-    opts.onRenamed(resolveWhitelist(groups, entries).resolved);
+    opts.onRenamed(resolveWhitelist(groups, entries).resolved.filter((g) => matched.has(g.jid)));
   });
 
   async function lookup(attempt: number): Promise<void> {
@@ -54,6 +58,7 @@ export async function watchWhitelist(opts: WhitelistWatchOptions): Promise<void>
       const { resolved, warnings } = resolveWhitelist(groups, entries);
       for (const w of warnings) logger.warn({ warning: w }, 'whitelist');
       names = new Map(groups.map((g) => [g.id, g.subject]));
+      matched = new Set(resolved.map((g) => g.jid));
       opts.onResolved(resolved, groups);
     } catch (err) {
       const retryInMs = backoffDelayMs(attempt, {

@@ -193,7 +193,8 @@ capture, `✅` from the moment the file reached Immich. Reactions only go to gro
 that are whitelisted at that moment. Once the daemon learns that a group was
 renamed and no longer matches, it starts no new ones there, but one it is already
 sending can still arrive, and a member's device can still ask for an earlier one
-again. Media from that group is still copied until the next reconnect. Files that
+again. Media from that group is still copied until the next reconnect. A group
+whose new name starts to match is picked up at the next reconnect. Files that
 come from a chat export get no reactions.
 
 ## Backfill (older media)

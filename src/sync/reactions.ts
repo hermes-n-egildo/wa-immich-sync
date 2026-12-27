@@ -1,5 +1,12 @@
 import type Database from 'better-sqlite3';
-import { generateMessageIDV2, type BinaryNode, type proto, type WAMessageKey, type WASocket } from '@whiskeysockets/baileys';
+import {
+  generateMessageIDV2,
+  getBinaryNodeChild,
+  type BinaryNode,
+  type proto,
+  type WAMessageKey,
+  type WASocket,
+} from '@whiskeysockets/baileys';
 import { backoffDelayMs } from '../util/backoff.ts';
 import { openDb } from './db.ts';
 
@@ -32,10 +39,11 @@ export async function relayAndConfirm(
   let onAck!: (ack: BinaryNode) => void;
   let giveUp!: () => void;
   const answer = new Promise<void>((resolve, reject) => {
-    onAck = ({ attrs }) => {
-      if (attrs.id !== messageId) return;
-      if (attrs.error) reject(new Error(`WhatsApp refused the message (${attrs.error})`));
-      else resolve();
+    onAck = (ack) => {
+      if (ack.attrs.id !== messageId) return;
+      const refusal = getBinaryNodeChild(ack, 'error');
+      if (!ack.attrs.error && !refusal) return resolve();
+      reject(new Error(`WhatsApp refused the message (${ack.attrs.error ?? refusal?.attrs.code ?? 'no code'})`));
     };
     giveUp = () => reject(new Error('WhatsApp did not confirm the message'));
   });
@@ -71,7 +79,8 @@ interface DueReaction {
  * Messages still owed a reaction. An upload can finish hours after capture,
  * after a restart, or while WhatsApp is disconnected, so the message key (which
  * a group reaction needs, sender included) stays on disk until WhatsApp has
- * accepted the last reaction.
+ * accepted the last reaction. Without a `stored` emoji that is `captured`, which
+ * then stays owed after the upload too.
  *
  * Which stage a message is at is read from the `synced` and `outbox` tables, so
  * both stores must be constructed first on the same database.
@@ -91,6 +100,7 @@ export class ReactionStore {
         message_id  TEXT PRIMARY KEY,
         group_jid   TEXT NOT NULL,
         key_json    TEXT NOT NULL,
+        created_at  INTEGER NOT NULL,
         attempts    INTEGER NOT NULL DEFAULT 0,
         next_try_at INTEGER
       );
@@ -102,17 +112,21 @@ export class ReactionStore {
     const { remoteJid, id, fromMe, participant } = key;
     this.db
       .prepare(
-        'INSERT OR REPLACE INTO reaction_queue (message_id, group_jid, key_json, next_try_at) VALUES (?, ?, ?, ?)',
+        `INSERT OR REPLACE INTO reaction_queue (message_id, group_jid, key_json, created_at, next_try_at)
+         VALUES (?, ?, ?, ?, ?)`,
       )
       .run(
         messageId,
         remoteJid,
         JSON.stringify({ remoteJid, id, fromMe, participant }),
+        now,
         this.emojis.captured ? now : null,
       );
   }
 
-  isStored(messageId: string): boolean {
+  /** The upload has finished, so `stored` is shown in place of `captured`. */
+  showsStored(messageId: string): boolean {
+    if (!this.emojis.stored) return false;
     return this.db.prepare('SELECT 1 FROM synced WHERE message_id = ?').get(messageId) !== undefined;
   }
 
@@ -125,7 +139,7 @@ export class ReactionStore {
   next(now: number, groupJids: Iterable<string>): DueReaction | null {
     const longestDue = this.db.prepare(
       `SELECT r.message_id AS messageId, r.key_json AS keyJson, r.attempts, r.next_try_at AS dueAt,
-              s.created_at AS storedAt, o.created_at AS queuedAt
+              r.created_at AS capturedAt, s.created_at AS storedAt, o.message_id AS queued
          FROM reaction_queue r
          LEFT JOIN synced s ON s.message_id = r.message_id
          LEFT JOIN outbox o ON o.message_id = r.message_id
@@ -142,15 +156,17 @@ export class ReactionStore {
               keyJson: string;
               attempts: number;
               dueAt: number;
+              capturedAt: number;
               storedAt: number | null;
-              queuedAt: number | null;
+              queued: string | null;
             }
           | undefined;
         if (!row) break;
         const { messageId, attempts, dueAt, storedAt } = row;
-        const stage: ReactionStage = storedAt === null ? 'captured' : 'stored';
-        const reachedAt = storedAt ?? row.queuedAt;
-        if (this.emojis[stage] && reachedAt !== null && reachedAt >= now - this.retentionMs) {
+        const stage: ReactionStage = storedAt !== null && this.emojis.stored ? 'stored' : 'captured';
+        const reachedAt = stage === 'stored' ? storedAt! : row.capturedAt;
+        const dropped = storedAt === null && row.queued === null;
+        if (this.emojis[stage] && !dropped && reachedAt >= now - this.retentionMs) {
           if (!first || dueAt < first.dueAt) {
             first = { messageId, key: JSON.parse(row.keyJson) as WAMessageKey, stage, attempts, dueAt };
           }
@@ -177,7 +193,7 @@ export class ReactionStore {
   }
 
   markStored(messageId: string, now: number): void {
-    if (!this.emojis.stored) return this.remove(messageId);
+    if (!this.emojis.stored) return; // captured may still be owed
     this.db
       .prepare('UPDATE reaction_queue SET attempts = 0, next_try_at = ? WHERE message_id = ?')
       .run(now, messageId);
@@ -202,32 +218,37 @@ export class ReactionStore {
 
   /**
    * Scans the whole queue, so call it rarely. Forgets messages that can no
-   * longer get a useful reaction: the drain gave up on them, or they were stored
-   * and that is not shown, or was too long ago. Parks those that only wait for
-   * their upload, because captured is not shown or was too long ago. Wakes any
-   * whose upload finished without markStored, as when the process died between
-   * the two.
+   * longer get a useful reaction: the drain gave up on them, or they were
+   * uploaded and their last reaction is too late. Parks those that only wait for
+   * their upload, because captured is not shown or is too late, or forgets them
+   * if stored is not shown either. Wakes any whose upload finished without
+   * markStored, as when the process died between the two.
    *
    * `synced` holds every message ever copied, so look rows up in it one by one
    * by primary key: a plain IN (SELECT ...) with a date would read all of it.
    */
   tidy(now: number): void {
-    const since = (stage: ReactionStage) => (this.emojis[stage] ? now - this.retentionMs : Infinity);
+    const oldest = now - this.retentionMs;
     const queued = 'SELECT 1 FROM outbox o WHERE o.message_id = reaction_queue.message_id';
     this.db
       .prepare(
         `DELETE FROM reaction_queue
           WHERE NOT EXISTS (${queued})
             AND NOT EXISTS (SELECT 1 FROM synced s
-                             WHERE s.message_id = reaction_queue.message_id AND s.created_at >= ?)`,
+                             WHERE s.message_id = reaction_queue.message_id
+                               AND ${this.emojis.stored ? 's' : 'reaction_queue'}.created_at >= ?)`,
       )
-      .run(since('stored'));
+      .run(oldest);
     this.db
       .prepare(
         `UPDATE reaction_queue SET attempts = 0, next_try_at = NULL
-          WHERE next_try_at IS NOT NULL AND EXISTS (${queued} AND o.created_at < ?)`,
+          WHERE next_try_at IS NOT NULL AND created_at < ? AND EXISTS (${queued})`,
       )
-      .run(since('captured'));
+      .run(this.emojis.captured ? oldest : Infinity);
+    if (!this.emojis.stored) {
+      this.db.prepare('DELETE FROM reaction_queue WHERE next_try_at IS NULL').run();
+      return;
+    }
     this.db
       .prepare(
         `UPDATE reaction_queue SET next_try_at = ?
@@ -319,7 +340,7 @@ export function createReactor(deps: ReactorDeps) {
     } catch (err) {
       warn(err, 'reaction failed, will retry', { messageId, stage, attempts: attempts + 1 });
       // Taken over by a newer connection, or a later reaction is due by now.
-      if (link !== on || (stage === 'captured' && store.isStored(messageId))) return;
+      if (link !== on || (stage === 'captured' && store.showsStored(messageId))) return;
       const retryInMs = backoffDelayMs(attempts, {
         baseMs: RETRY_BASE_MS,
         maxMs: RETRY_MAX_MS,
@@ -392,11 +413,11 @@ export function createReactor(deps: ReactorDeps) {
      */
     updateOutgoing(message: proto.IMessage): proto.IMessage {
       const { reactionMessage } = message;
-      if (!reactionMessage || !emojis.stored || reactionMessage.text !== emojis.captured) return message;
+      if (!reactionMessage || reactionMessage.text !== emojis.captured) return message;
       const { remoteJid, id } = reactionMessage.key ?? {};
       let outdated = false;
       attempt(() => {
-        outdated = store.isStored(`${remoteJid}:${id}`);
+        outdated = store.showsStored(`${remoteJid}:${id}`);
       }, 'could not check whether a reaction is out of date');
       return outdated ? { ...message, reactionMessage: { ...reactionMessage, text: emojis.stored } } : message;
     },
