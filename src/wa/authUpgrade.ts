@@ -35,13 +35,15 @@ export async function upgradeAuthDir(authDir: string): Promise<boolean> {
   if (existsSync(marker)) return false;
   await mkdir(authDir, { recursive: true });
 
-  for (const name of await readdir(authDir)) {
+  const names = await readdir(authDir);
+  // First, so that nothing failing below can leave these for 7.x to trust.
+  // Includes `.bak` files, which it would otherwise restore.
+  const isMemory = (name: string): boolean => name.startsWith('sender-key-memory-');
+  for (const name of names.filter(isMemory)) await rm(join(authDir, name));
+
+  for (const name of names) {
     const path = join(authDir, name);
-    // Includes `.bak` files, which 7.x would otherwise restore.
-    if (name.startsWith('sender-key-memory-')) {
-      await rm(path);
-      continue;
-    }
+    if (isMemory(name)) continue;
     if (!name.endsWith('.json') || name === 'creds.json') continue;
     const content = await readFile(path, 'utf8');
     if (!isJson(content)) {
