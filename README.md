@@ -225,7 +225,8 @@ version; changing only the code leaves sessions it cannot find. The copy grants 
 account, so store it as a credential and delete it when it is no longer needed. The dedup database
 and the outbox are not affected.
 
-Files the daemon creates are readable only by the user it runs as.
+Files the daemon creates are readable only by the user it runs as, and at startup it removes other
+users' access to `WA_AUTH_DIR`.
 
 ## Scripts
 

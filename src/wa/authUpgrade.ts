@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 /** Present once the upgrade is complete. Not `.json`, so Baileys ignores it. */
@@ -16,6 +16,10 @@ const HOSTED_DEVICE = '99';
  * directory and returns whether it did. Must run before Baileys opens the
  * directory. If interrupted, the next call starts over.
  *
+ * - Damaged files: 6.x wrote in place, so a crash could leave half a file, which
+ *   it then treated as missing. 7.x fails on one every time, even when saving a
+ *   replacement, so they are set aside as `.damaged`. Except `creds.json`: there,
+ *   an error is better than silently starting over as an unpaired device.
  * - Received group keys: 6.x stored a sender's key under the bare user number,
  *   7.x looks for a suffix naming the kind of address. Without a copy under the
  *   new name, group media could not be decrypted until the sender shared a new
@@ -31,26 +35,42 @@ export async function upgradeAuthDir(authDir: string): Promise<boolean> {
   if (existsSync(marker)) return false;
   await mkdir(authDir, { recursive: true });
 
-  const names = await readdir(authDir);
-  for (const name of names) {
+  for (const name of await readdir(authDir)) {
+    const path = join(authDir, name);
+    // Includes `.bak` files, which 7.x would otherwise restore.
+    if (name.startsWith('sender-key-memory-')) {
+      await rm(path);
+      continue;
+    }
+    if (!name.endsWith('.json') || name === 'creds.json') continue;
+    const content = await readFile(path, 'utf8');
+    if (!isJson(content)) {
+      await rename(path, `${path}.damaged`);
+      continue;
+    }
     const [, prefix, device] = LEGACY_SENDER_KEY.exec(name) ?? [];
     if (!prefix || !device) continue;
-    const content = await readFile(join(authDir, name), 'utf8');
-    // 6.x ignored a damaged file; 7.x fails on one, so do not spread it.
-    if (!isJson(content)) continue;
     // Domain numbers from Baileys' WAJIDDomains: LID 1, HOSTED 128, HOSTED_LID 129.
     for (const domain of device === HOSTED_DEVICE ? [128, 129] : [1]) {
       await publish(join(authDir, `${prefix}_${domain}--${device}.json`), content);
     }
   }
 
-  // Includes `.bak` files, which 7.x would otherwise restore.
-  for (const name of names) {
-    if (name.startsWith('sender-key-memory-')) await rm(join(authDir, name), { force: true });
-  }
-
   await writeFile(marker, '', { flush: true });
   return true;
+}
+
+/**
+ * Take away other users' access to login data that already exists. Baileys keeps
+ * the previous version of a file as `.bak` with its old permissions, so new
+ * files being private is not enough.
+ */
+export async function restrictAccess(authDir: string): Promise<void> {
+  if (!existsSync(authDir)) return;
+  for (const path of [authDir, ...(await readdir(authDir)).map((name) => join(authDir, name))]) {
+    const { mode } = await stat(path);
+    if (mode & 0o077) await chmod(path, mode & 0o700);
+  }
 }
 
 /**

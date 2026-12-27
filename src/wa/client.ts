@@ -11,7 +11,7 @@ import qrcode from 'qrcode-terminal';
 import type { Logger } from '../logger.ts';
 import { startStallWatchdog } from '../util/stallWatchdog.ts';
 import { backoffDelayMs } from '../util/backoff.ts';
-import { upgradeAuthDir } from './authUpgrade.ts';
+import { restrictAccess, upgradeAuthDir } from './authUpgrade.ts';
 
 /**
  * A healthy Baileys link exchanges keepalive frames every ~30s. Total inbound
@@ -86,6 +86,11 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
 
   // Only on the first start: on a reconnect the old socket may still be writing.
   if (opts.reconnectAttempt === undefined) {
+    try {
+      await restrictAccess(opts.authDir);
+    } catch (err) {
+      opts.logger.warn({ err: (err as Error).message }, 'other users may be able to read the login data');
+    }
     try {
       if (await upgradeAuthDir(opts.authDir)) opts.logger.info('login data upgraded for Baileys 7');
     } catch (err) {

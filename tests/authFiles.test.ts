@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, statSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, statSync, writeFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -53,6 +53,20 @@ it('keeps login files private, including the temporary and backup ones', async (
   saveBlocked();
   await expect.poll(() => errors.mock.calls.length).toBe(1);
   expect(mode(join(blocked, 'creds.json.tmp'))).toBe(0o600);
+});
+
+it('makes login files that other users could read private, and their backups', async () => {
+  const dir = join(mkdtempSync(join(tmpdir(), 'auth-files-')), 'auth');
+  mkdirSync(dir);
+  const creds = join(dir, 'creds.json');
+  writeFileSync(creds, '{}');
+  expect([mode(dir), mode(creds)]).toEqual([0o755, 0o644]);
+
+  const saveCreds = await start(dir);
+  expect(mode(dir)).toBe(0o700);
+  saveCreds();
+  await expect.poll(() => mode(`${creds}.bak`)).toBe(0o600);
+  await expect.poll(() => mode(creds)).toBe(0o600);
 });
 
 // Root ignores directory permissions.

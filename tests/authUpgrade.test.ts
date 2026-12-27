@@ -77,10 +77,28 @@ describe('received group keys', () => {
     expect(existsSync(join(dir, `${LID_COPY}.tmp`))).toBe(false);
   });
 
-  it('does not copy a damaged key', async () => {
-    const dir = authDir({ [fixture.lid.fileName]: fixture.lid.content.slice(0, 40) });
+  it('accepts a new key from a sender whose saved key was damaged', async () => {
+    const author = '15550000002:1@s.whatsapp.net';
+    const damaged = `sender-key-${GROUP}--15550000002--1.json`;
+    const dir = authDir({ [damaged]: fixture.lid.content.slice(0, 40) });
     await upgradeAuthDir(dir);
-    expect(existsSync(join(dir, LID_COPY))).toBe(false);
+    expect(existsSync(join(dir, `${damaged}.damaged`))).toBe(true);
+
+    const sender = repository((await useMultiFileAuthState(authDir())).state);
+    const sent = await sender.encryptGroupMessage({ group: GROUP, meId: author, data: Buffer.from('new photo') });
+    const receiver = repository((await useMultiFileAuthState(dir)).state);
+    await receiver.processSenderKeyDistributionMessage({
+      item: { groupId: GROUP, axolotlSenderKeyDistributionMessage: sent.senderKeyDistributionMessage },
+      authorJid: author,
+    });
+    const plain = await receiver.decryptGroupMessage({ group: GROUP, authorJid: author, msg: sent.ciphertext });
+    expect(Buffer.from(plain).toString()).toBe('new photo');
+  });
+
+  it('sets aside any other damaged file, but never creds.json', async () => {
+    const dir = authDir({ 'session-1.0.json': '{"a', 'creds.json': '{"a' });
+    await upgradeAuthDir(dir);
+    expect(readdirSync(dir).sort()).toEqual([UPGRADE_MARKER, 'creds.json', 'session-1.0.json.damaged'].sort());
   });
 });
 
