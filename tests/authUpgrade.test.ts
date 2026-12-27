@@ -131,12 +131,18 @@ describe('received group keys', () => {
 });
 
 describe('our own group key', () => {
-  it('reaches members that 6.x had recorded as already having it', async () => {
+  it.each<{ when: string; files: Record<string, string> }>([
+    { when: '6.x had recorded them as already having it', files: { [fixture.own.fileName]: fixture.own.content } },
+    {
+      when: 'the key they already had was damaged later',
+      files: { [UPGRADE_MARKER]: '', [`sender-key-${GROUP}--900000000001_1--2.json`]: '{"a' },
+    },
+  ])('reaches members when $when', async ({ files }) => {
     const me = { id: '15550000001:2@s.whatsapp.net', lid: '900000000001:2@lid' };
     const bobJid = '900000000002:3@lid';
     const memory = JSON.stringify({ [bobJid]: true });
     const dir = authDir({
-      [fixture.own.fileName]: fixture.own.content,
+      ...files,
       [`sender-key-memory-${GROUP}.json`]: memory,
       [`sender-key-memory-${GROUP}.json.bak`]: memory,
     });

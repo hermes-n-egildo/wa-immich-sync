@@ -1,9 +1,12 @@
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { inspect } from 'node:util';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import makeWASocket, { BufferJSON, initAuthCreds, type AuthenticationState } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { startWaClient } from '../src/wa/client.ts';
@@ -23,6 +26,7 @@ beforeEach(() => {
 afterEach(() => {
   process.umask(umask);
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 async function start(authDir: string): Promise<() => void> {
@@ -75,8 +79,8 @@ it('makes login files that other users could read private, and their backups', a
 it.skipIf(process.getuid?.() === 0)('reports login data it cannot save instead of crashing', async () => {
   const errors = vi.spyOn(logger, 'error');
   const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
-  chmodSync(dir, 0o555);
   const saveCreds = await start(dir);
+  chmodSync(dir, 0o555);
   saveCreds();
   await expect.poll(() => errors.mock.calls.length).toBe(1);
   expect(errors.mock.calls[0]![0]).toMatchObject({ err: expect.stringContaining('EACCES') });
@@ -91,23 +95,41 @@ it('reports a damaged creds.json without quoting any of it', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
   writeFileSync(join(dir, 'creds.json'), 'c2VjcmV0');
   const err = await start(dir).catch((e: unknown) => e);
-  expect(err).toMatchObject({ message: expect.stringContaining('npm run pair') });
+  expect(err).toMatchObject({ message: expect.stringMatching(/^creds\.json in .* is damaged .*npm run pair/) });
   // Everything a logger could print: message, stack, cause and other fields.
   expect(inspect(err, { depth: null, showHidden: true })).not.toContain('c2V');
 });
 
-it.each(['null', '{}', '[]', '"text"'])('refuses credentials that are valid JSON but not credentials: %s', async (content) => {
+/** Credentials that have every field, with one of them emptied or cut short. */
+const incompleteCreds = (field: string, value: unknown): string =>
+  JSON.stringify({ ...initAuthCreds(), [field]: value }, BufferJSON.replacer);
+const INCOMPLETE = [
+  JSON.stringify({ noiseKey: {}, signedIdentityKey: {}, signedPreKey: {} }),
+  incompleteCreds('noiseKey', { public: Buffer.alloc(32), private: Buffer.alloc(0) }),
+  incompleteCreds('signedPreKey', { ...initAuthCreds().signedPreKey, signature: Buffer.alloc(63) }),
+  incompleteCreds('registrationId', undefined),
+];
+
+it.each(['null', '{}', '[]', '"text"', ...INCOMPLETE])('refuses credentials that are valid JSON but not credentials: %s', async (content) => {
   const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
   writeFileSync(join(dir, 'creds.json'), content);
-  await expect(start(dir)).rejects.toThrow('npm run pair');
+  await expect(start(dir)).rejects.toThrow(/^creds\.json in .*npm run pair/);
   expect(readFileSync(join(dir, 'creds.json'), 'utf8')).toBe(content);
   // Also as the only backup, which Baileys would read next.
   writeFileSync(join(dir, 'creds.json'), 'c2VjcmV0');
   writeFileSync(join(dir, 'creds.json.bak'), content);
-  await expect(start(dir)).rejects.toThrow('npm run pair');
+  await expect(start(dir)).rejects.toThrow(/^creds\.json\.bak in .*npm run pair/);
 });
 
-it.each(['{"a', 'null', '{}'])('recovers damaged credentials from a good backup, and keeps that backup good: %s', async (damaged) => {
+it('does not suggest pairing again when the credentials cannot be read for another reason', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
+  mkdirSync(join(dir, 'creds.json'));
+  const err = (await start(dir).catch((e: unknown) => e)) as Error;
+  expect(err.message).toMatch(/EISDIR/);
+  expect(err.message).not.toContain('npm run pair');
+});
+
+it.each(['{"a', 'null', '{}', ...INCOMPLETE])('recovers damaged credentials from a good backup, and keeps that backup good: %s', async (damaged) => {
   const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
   const creds = validCreds();
   writeFileSync(join(dir, 'creds.json'), damaged);
@@ -139,4 +161,83 @@ it('reports a key damaged while running without quoting any of it, and recovers 
 
   await start(dir);
   expect(await read()).toEqual({});
+});
+
+it('does not open the login data while 6.x records that a later start would delete remain', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
+  const record = join(dir, 'sender-key-memory-1@g.us.json');
+  mkdirSync(record); // cannot be removed like a file
+  vi.mocked(makeWASocket).mockClear();
+  await expect(start(dir)).rejects.toThrow('cannot prepare the login data');
+  expect(makeWASocket).not.toHaveBeenCalled();
+
+  rmdirSync(record);
+  await start(dir);
+  expect(makeWASocket).toHaveBeenCalledTimes(1);
+});
+
+describe('reconnecting', () => {
+  const sockets = () => vi.mocked(makeWASocket).mock;
+  const registrationId = () => sockets().lastCall![0].auth.creds.registrationId;
+
+  /** A connected client with credentials and their backup on disk; `drop` ends its connection. */
+  async function connected() {
+    const dir = mkdtempSync(join(tmpdir(), 'auth-files-'));
+    const path = join(dir, 'creds.json');
+    const creds = validCreds();
+    for (const name of [path, `${path}.bak`]) writeFileSync(name, creds);
+    vi.mocked(makeWASocket).mockClear();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const saveCreds = await start(dir);
+    const { ev } = sockets().results[0]!.value as unknown as { ev: EventEmitter };
+    const drop = () => void ev.emit('connection.update', { connection: 'close' });
+    return { path, creds, id: JSON.parse(creds).registrationId as number, saveCreds, drop };
+  }
+
+  it('recovers damaged credentials from a good backup', async () => {
+    const { path, id, drop } = await connected();
+    writeFileSync(path, 'null');
+    drop();
+    vi.advanceTimersByTime(5_000);
+    await expect.poll(() => sockets().calls.length).toBe(2);
+    expect(registrationId()).toBe(id);
+  });
+
+  it('keeps trying while the credentials are unusable', async () => {
+    const errors = vi.spyOn(logger, 'error');
+    const { path, creds, id, drop } = await connected();
+    for (const name of [path, `${path}.bak`]) writeFileSync(name, 'null');
+    drop();
+    for (const failures of [1, 2]) {
+      await expect.poll(() => vi.getTimerCount()).toBe(1);
+      vi.advanceTimersByTime(10_000);
+      await expect.poll(() => errors.mock.calls.length).toBe(failures);
+    }
+    expect(sockets().calls).toHaveLength(1);
+
+    writeFileSync(path, creds);
+    await expect.poll(() => vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(20_000);
+    await expect.poll(() => sockets().calls.length).toBe(2);
+    expect(registrationId()).toBe(id);
+  });
+
+  it('does not set credentials aside while the old connection is replacing them', async () => {
+    const { path, creds, id, saveCreds, drop } = await connected();
+    writeFileSync(path, 'null');
+    // A save blocks on this pipe until something reads from it.
+    execFileSync('mkfifo', [`${path}.tmp`]);
+    saveCreds();
+    drop();
+    vi.advanceTimersByTime(5_000);
+    await delay(200); // more than a reconnect takes here
+    expect(existsSync(`${path}.damaged`)).toBe(false);
+    // What the save moves into place should be a normal file.
+    renameSync(`${path}.tmp`, `${path}.pipe`);
+    writeFileSync(`${path}.tmp`, creds);
+    await readFile(`${path}.pipe`);
+    await expect.poll(() => sockets().calls.length).toBe(2);
+    expect(existsSync(`${path}.damaged`)).toBe(false);
+    expect(registrationId()).toBe(id);
+  });
 });

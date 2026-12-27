@@ -1,3 +1,4 @@
+import { basename } from 'node:path';
 import makeWASocket, {
   AuthFileCorruptError,
   DisconnectReason,
@@ -13,7 +14,7 @@ import qrcode from 'qrcode-terminal';
 import type { Logger } from '../logger.ts';
 import { startStallWatchdog } from '../util/stallWatchdog.ts';
 import { backoffDelayMs } from '../util/backoff.ts';
-import { assertUsableCreds, prepareAuthDir, restrictAccess } from './authUpgrade.ts';
+import { assertUsableCreds, oldRecordsForgotten, prepareAuthDir, recoverCreds, restrictAccess } from './authUpgrade.ts';
 
 /**
  * A healthy Baileys link exchanges keepalive frames every ~30s. Total inbound
@@ -101,22 +102,29 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
       }
       if (upgraded) opts.logger.info('login data upgraded for Baileys 7');
     } catch (err) {
-      // Without it, senders are asked to resend; not a reason to stay offline.
-      // The next start tries again.
+      if (!oldRecordsForgotten(opts.authDir)) {
+        throw new Error(
+          `cannot prepare the login data in ${opts.authDir} (${(err as NodeJS.ErrnoException).code}); ` +
+            'the directory must be writable and have free space',
+        );
+      }
+      // Without the rest, senders are asked to resend; not a reason to stay
+      // offline. The next start tries again.
       opts.logger.warn({ err: (err as Error).message }, 'could not finish preparing the login data');
     }
   }
 
-  const { state, saveCreds } = await assertUsableCreds(opts.authDir)
-    .then(() => useMultiFileAuthState(opts.authDir))
-    .catch((err: NodeJS.ErrnoException) => {
-      // Not the original error: for a damaged file it quotes part of the content,
-      // which would put a piece of the login secrets in the log.
-      throw new Error(
-        `cannot read the WhatsApp login data in ${opts.authDir} (${err.code ?? err.name}); ` +
-          'if it is damaged, delete the directory and run `npm run pair` again',
-      );
-    });
+  const { state, saveCreds } = await loadLogin(opts).catch((err: NodeJS.ErrnoException) => {
+    // Not the original error: for a damaged file it quotes part of the content,
+    // which would put a piece of the login secrets in the log.
+    const file = err.path ? basename(err.path) : 'the login data';
+    throw new Error(
+      err instanceof AuthFileCorruptError
+        ? `${file} in ${opts.authDir} is damaged and there is no good backup; ` +
+          'delete the directory and run `npm run pair` again'
+        : `cannot read ${file} in ${opts.authDir} (${err.code ?? err.name})`,
+    );
+  });
   // The same for keys, which are read as they are needed: Baileys logs those
   // errors itself.
   const keys: SignalKeyStore = {
@@ -153,13 +161,15 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
 
   // Every save writes the complete credentials, so a later one makes up for a
   // failed one. Unhandled, the rejection would end the process.
+  let saved = Promise.resolve();
   sock.ev.on('creds.update', () => {
-    saveCreds().catch((err: Error) =>
+    const save = saveCreds().catch((err: Error) =>
       opts.logger.error(
         { err: err.message, authDir: opts.authDir },
         'could not save the WhatsApp login data; the directory must be writable and have free space',
       ),
     );
+    saved = saved.then(() => save);
   });
 
   const watchdog = startStallWatchdog({
@@ -221,31 +231,9 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
         opts.logger.error('Logged out by WhatsApp. Delete the auth dir and re-run `npm run pair`.');
         return;
       }
-      // Transient disconnect: recreate the socket (listeners re-register),
-      // spacing attempts out so a persistent rejection cannot become a storm.
-      const nextAttempt = reconnectAttempt + 1;
-      const delayMs = backoffDelayMs(reconnectAttempt, {
-        baseMs: RECONNECT_BASE_MS,
-        maxMs: RECONNECT_MAX_MS,
-        jitterRatio: RECONNECT_JITTER,
-      });
-      opts.logger.info({ attempt: nextAttempt, delayMs }, 'scheduling WhatsApp reconnect');
-      try {
-        opts.onReconnectScheduled?.({ attempt: nextAttempt, delayMs, statusCode });
-      } catch (err) {
-        // This handler is synchronous and inside Baileys' event emitter; a
-        // throw here would escape into the emitter and skip the reconnect
-        // scheduled below, turning an alerting failure into a dead link.
-        opts.logger.warn(
-          { err: err instanceof Error ? err.message : String(err) },
-          'onReconnectScheduled threw',
-        );
-      }
-      setTimeout(() => {
-        startWaClient({ ...opts, reconnectAttempt: nextAttempt }).catch((err) =>
-          opts.logger.error(err, 'reconnect failed'),
-        );
-      }, delayMs);
+      // Transient disconnect: recreate the socket (listeners re-register), once
+      // this one has finished saving the credentials the next will read.
+      scheduleReconnect(opts, reconnectAttempt, { statusCode, after: () => saved });
     }
   });
 
@@ -275,4 +263,51 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
   }
 
   return sock;
+}
+
+/** Read the saved login data, falling back to the backup of damaged credentials. */
+async function loadLogin({ authDir, logger }: WaClientOptions): ReturnType<typeof useMultiFileAuthState> {
+  if (await recoverCreds(authDir)) logger.warn('creds.json was damaged; restored it from its backup');
+  await assertUsableCreds(authDir);
+  return useMultiFileAuthState(authDir);
+}
+
+/**
+ * Connect again, after a delay that grows with the number of `failures` in a row
+ * so that a persistent rejection cannot become a storm. If that fails before
+ * there is a socket, as when the login data cannot be read, no close event would
+ * follow, so it schedules the next attempt itself. Uploads go on meanwhile, and
+ * the health check reports the missing link.
+ */
+function scheduleReconnect(
+  opts: WaClientOptions,
+  failures: number,
+  { statusCode, after }: { statusCode?: number; after?: () => Promise<void> } = {},
+): void {
+  const attempt = failures + 1;
+  const delayMs = backoffDelayMs(failures, {
+    baseMs: RECONNECT_BASE_MS,
+    maxMs: RECONNECT_MAX_MS,
+    jitterRatio: RECONNECT_JITTER,
+  });
+  opts.logger.info({ attempt, delayMs }, 'scheduling WhatsApp reconnect');
+  try {
+    opts.onReconnectScheduled?.({ attempt, delayMs, statusCode });
+  } catch (err) {
+    // Called from inside Baileys' event emitter; a throw here would escape into
+    // it and skip the reconnect scheduled below, turning an alerting failure
+    // into a dead link.
+    opts.logger.warn({ err: err instanceof Error ? err.message : String(err) }, 'onReconnectScheduled threw');
+  }
+  setTimeout(() => {
+    void (async () => {
+      try {
+        await after?.();
+        await startWaClient({ ...opts, reconnectAttempt: attempt });
+      } catch (err) {
+        opts.logger.error(err, 'reconnect failed');
+        scheduleReconnect(opts, attempt);
+      }
+    })();
+  }, delayMs);
 }

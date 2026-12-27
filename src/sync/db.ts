@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs';
+import { chmodSync, mkdirSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
 import Database from 'better-sqlite3';
 
@@ -8,7 +8,10 @@ import Database from 'better-sqlite3';
  * single transaction, and sqlite transactions do not span connections.
  */
 export function openDb(path: string): Database.Database {
-  if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
+  if (path !== ':memory:') {
+    mkdirSync(dirname(path), { recursive: true });
+    restrictAccess(path);
+  }
   const db = new Database(path);
   db.pragma('journal_mode = WAL');
   // WAL's default synchronous level is NORMAL, which fsyncs the WAL only at
@@ -19,4 +22,19 @@ export function openDb(path: string): Database.Database {
   // under NORMAL. FULL fsyncs the WAL on every commit, closing that gap.
   db.pragma('synchronous = FULL');
   return db;
+}
+
+/**
+ * Take away other users' access to a database from an earlier version. SQLite
+ * gives the files it creates next to it the same permissions, whatever the umask.
+ */
+function restrictAccess(path: string): void {
+  for (const file of [path, `${path}-wal`, `${path}-shm`]) {
+    const mode = statSync(file, { throwIfNoEntry: false })?.mode ?? 0;
+    try {
+      if (mode & 0o077) chmodSync(file, mode & 0o700);
+    } catch {
+      // Not the owner. It can still be used, with the permissions it has.
+    }
+  }
 }

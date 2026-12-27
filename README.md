@@ -105,9 +105,9 @@ npm run pair
 Scan the QR: **WhatsApp → Linked Devices → Link a device**. Auth is saved under `data/auth/`.
 Press `Ctrl+C` once connected.
 
-This step does not ask WhatsApp for older messages, and drops those that arrive while it runs. To
-get the most from `BACKFILL=true`, skip it if you already know your group names or JIDs: start the
-daemon (step 3) and scan the QR in its log instead.
+This step does not ask WhatsApp for its full history, and drops older messages that arrive while it
+runs. To get the most from `BACKFILL=true`, skip it if you already know your group names or JIDs:
+start the daemon (step 3) and scan the QR in its log instead.
 
 ### 2. Find your group names
 
@@ -233,12 +233,13 @@ to read new media, and group members unable to read its messages. Any such copy 
 to the linked account: store it as a credential and delete it.
 
 If a login file is damaged, for example by a power loss, the next start renames it to `.damaged` and
-WhatsApp exchanges that key again. Damaged credentials (`creds.json`) are restored from their backup;
-without a good one, the daemon stops.
+WhatsApp exchanges that key again. Damaged credentials (`creds.json`) are restored from their backup,
+also when reconnecting. Without a good backup the daemon does not start; if it is already running, it
+keeps uploading what it has and the health check reports the lost link.
 
 Files the daemon creates are readable only by the user it runs as, and at startup it removes other
-users' access to `WA_AUTH_DIR`. Other files from an earlier version, such as the dedup database,
-keep their permissions.
+users' access to `WA_AUTH_DIR` and the dedup database. Other files from an earlier version keep their
+permissions.
 
 ## Scripts
 

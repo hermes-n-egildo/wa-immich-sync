@@ -84,6 +84,14 @@ it('survives a failed phone request for an undecryptable message and still asks 
     .filter(({ msg, xml }) => msg === 'xml send' && xml?.startsWith('<receipt'))
     .map(({ xml }) => xml!.replaceAll("'", '"'));
   expect(receipts).toHaveLength(1);
+  // Baileys logs the above before it writes the receipt, and this after.
+  await expect
+    .poll(() =>
+      logs
+        .map((line) => JSON.parse(line) as { msg: string; msgAttrs?: { id: string } })
+        .some(({ msg, msgAttrs }) => msg === 'sent retry receipt' && msgAttrs?.id === 'TESTUNDECRYPTABLE'),
+    )
+    .toBe(true);
   const [receipt] = receipts;
   expect(receipt).toMatch(/^<receipt [^>]*type="retry"/);
   expect(receipt).toMatch(/^<receipt [^>]*to="120363000000000000@g\.us"/);

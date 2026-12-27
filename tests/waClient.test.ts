@@ -33,6 +33,7 @@ vi.mock('../src/wa/authUpgrade.ts', () => ({
   restrictAccess: vi.fn(async () => {}),
   prepareAuthDir: vi.fn(async () => ({ upgraded: false, damaged: 0 })),
   assertUsableCreds: vi.fn(async () => {}),
+  recoverCreds: vi.fn(async () => false),
 }));
 
 interface FakeSock {

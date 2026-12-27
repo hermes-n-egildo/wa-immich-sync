@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { chmod, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { AuthFileCorruptError, BufferJSON, type AuthenticationCreds } from '@whiskeysockets/baileys';
 
 /** Present once the upgrade is complete. Not `.json`, so Baileys ignores it. */
 export const UPGRADE_MARKER = 'baileys-7-upgrade-done';
@@ -36,6 +37,15 @@ export async function prepareAuthDir(authDir: string): Promise<{ upgraded: boole
 }
 
 /**
+ * Whether the records described below are gone, so that Baileys may open the
+ * directory even if the rest of the upgrade failed. Before that, 7.x could add
+ * its own records, which the next attempt would delete.
+ */
+export function oldRecordsForgotten(authDir: string): boolean {
+  return [FORGOTTEN_MARKER, UPGRADE_MARKER].some((name) => existsSync(join(authDir, name)));
+}
+
+/**
  * Our own group key: 7.x creates a new one for LID groups, but would trust 6.x's
  * record that members already have it and not send it, leaving them unable to
  * read our messages. Without the record, the next message carries the key.
@@ -56,26 +66,43 @@ async function forgetWhoHasOurKeys(authDir: string): Promise<void> {
 /**
  * Rename damaged files to `.damaged` and return how many there were. A crash or
  * power loss can leave half a file. 6.x treated one as missing; 7.x fails on it
- * every time, while it replaces a missing one.
+ * every time, while it replaces a missing one. For the credentials, see
+ * recoverCreds.
  *
- * `creds.json`, also if it is JSON but not credentials, only if its backup is
- * good: the next save would replace that with the damaged file. Otherwise it
- * stays, because an error is better than silently starting over as an unpaired
- * device.
+ * If a group key was our own, 7.x creates a new one, but sends it only to
+ * members not on record as having it. So that record goes too, and first: a
+ * crash in between must not leave it behind. For someone else's key this only
+ * sends ours once more.
  */
 async function setAsideDamaged(authDir: string): Promise<number> {
   let damaged = 0;
   for (const name of await readdir(authDir)) {
-    if (!/\.json(\.bak)?$/.test(name) || name === 'creds.json.bak') continue;
+    if (!/\.json(\.bak)?$/.test(name) || name.startsWith('creds.json')) continue;
     const path = join(authDir, name);
-    const content = await readJson(path);
-    if (name === 'creds.json') {
-      if (isCreds(content) || !isCreds(await readJson(`${path}.bak`))) continue;
-    } else if (content !== undefined) continue;
+    // Missing by now if it was a record removed below.
+    if (!existsSync(path) || (await readJson(path)) !== undefined) continue;
+    const [, group] = /^sender-key-(?!memory-)(.+?)--/.exec(name) ?? [];
+    if (group) {
+      const record = join(authDir, `sender-key-memory-${group}.json`);
+      for (const old of [record, `${record}.bak`]) await rm(old, { force: true });
+    }
     await rename(path, `${path}.damaged`);
     damaged++;
   }
   return damaged;
+}
+
+/**
+ * Set `creds.json` aside if it is damaged, or JSON but not credentials, and its
+ * backup is good: the next save would replace that with the damaged file.
+ * Otherwise it stays, because an error is better than silently starting over as
+ * an unpaired device. Returns whether it did. No save may be in progress.
+ */
+export async function recoverCreds(authDir: string): Promise<boolean> {
+  const path = join(authDir, 'creds.json');
+  if (!existsSync(path) || isCreds(await readJson(path)) || !isCreds(await readJson(`${path}.bak`))) return false;
+  await rename(path, `${path}.damaged`);
+  return true;
 }
 
 /**
@@ -104,9 +131,10 @@ async function copyReceivedKeys(authDir: string): Promise<void> {
  */
 export async function assertUsableCreds(authDir: string): Promise<void> {
   for (const name of ['creds.json', 'creds.json.bak']) {
-    const creds = await readJson(join(authDir, name));
+    const path = join(authDir, name);
+    const creds = await readJson(path);
     if (creds === undefined) continue;
-    if (!isCreds(creds)) throw new Error(`${name} holds no credentials`);
+    if (!isCreds(creds)) throw new AuthFileCorruptError(path, undefined);
     return;
   }
 }
@@ -135,17 +163,26 @@ async function publish(path: string, content: string): Promise<void> {
   await rename(`${path}.tmp`, path);
 }
 
+/** Whether these are the parts of the credentials that Baileys cannot connect without. */
 function isCreds(value: unknown): boolean {
-  const { noiseKey, signedIdentityKey, signedPreKey } = (value ?? {}) as Record<string, unknown>;
-  return Boolean(noiseKey && signedIdentityKey && signedPreKey);
+  const { noiseKey, signedIdentityKey, signedPreKey, registrationId } = (value ?? {}) as Partial<AuthenticationCreds>;
+  const isBytes = (data: unknown, length: number) => data instanceof Uint8Array && data.length === length;
+  return (
+    [noiseKey, signedIdentityKey, signedPreKey?.keyPair].every(
+      (pair) => isBytes(pair?.public, 32) && isBytes(pair?.private, 32),
+    ) &&
+    isBytes(signedPreKey?.signature, 64) &&
+    Number.isInteger(signedPreKey?.keyId) &&
+    Number.isInteger(registrationId)
+  );
 }
 
-/** The content of a file, or undefined if it is missing or not JSON. */
+/** The content of a file as Baileys reads it, or undefined if it is missing or damaged. */
 async function readJson(path: string): Promise<unknown> {
   if (!existsSync(path)) return undefined;
   const text = await readFile(path, 'utf8');
   try {
-    return JSON.parse(text);
+    return JSON.parse(text, BufferJSON.reviver);
   } catch {
     return undefined;
   }
