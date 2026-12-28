@@ -72,6 +72,20 @@ function setup(albumName = 'Daycare') {
   return { drain, outbox, dedup, immich, filePath, logger };
 }
 
+it('starts the retry cooldown when a long request fails, rather than when its scan started', async () => {
+  const { outbox, dedup, immich, filePath, logger } = setup('');
+  let clock = 1_000;
+  immich.uploadBlob.mockImplementation(async () => { clock += 900_000; throw new Error('upload timeout'); });
+  const drain = startDrain({ immich, outbox, logger, autoStart: false, now: () => clock, batchSize: 10,
+    baseBackoffMs: 30_000, maxBackoffMs: 60_000 });
+  try {
+    expect(await drain.tick()).toMatchObject({ deferred: 1 });
+    expect(outbox.due(clock, 10)).toHaveLength(0);
+    expect(outbox.due(clock + 36_001, 10)[0]!.nextTryAt).toBeGreaterThanOrEqual(clock + 24_000);
+    await drain.tick(); expect(immich.uploadBlob).toHaveBeenCalledOnce();
+  } finally { await drain.stop(); dedup.close(); rmSync(dirname(filePath), { recursive: true, force: true }); }
+});
+
 /** Bumps `attempts` without touching `next_try_at`, so the row stays due. */
 function bumpAttempts(outbox: OutboxStore, messageId: string, times: number): void {
   for (let i = 0; i < times; i += 1) outbox.defer(messageId, 'seed', 0);

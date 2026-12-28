@@ -14,7 +14,7 @@ export class TargetRegistry {
     let client = this.clients.get(targetId);
     if (!client) {
       client = new ImmichClient({ baseUrl: this.url, apiKey: key, ownedAlbumsOnly: true,
-        fetchImpl: (input, init) => fetch(input, { ...init, signal: AbortSignal.timeout(
+        fetchImpl: (input, init) => fetch(input, { ...init, redirect: 'error', signal: AbortSignal.timeout(
           init?.method === 'POST' && init.body instanceof FormData ? this.uploadTimeoutMs : 30_000,
         ) }),
       });

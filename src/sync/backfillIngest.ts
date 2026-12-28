@@ -93,7 +93,10 @@ export async function handleBackfillMessage(
     if (deps.enforceZipCutover && messageId && deps.captures && !deps.captures.acceptsZip(messageId, Number(m.messageTimestamp ?? 0))) {
       throw new Error('Unrecognized ZIP predates the upgrade cutover or has no timestamp; send a fresh ZIP message to confirm its destination');
     }
-    const admitted = messageId ? deps.captures?.claimCapture(messageId, targetId) : undefined;
+    // Captions and routed defaults are already known. Persist them with the
+    // owner before download can fail; only legacy dynamic lookup waits.
+    const knownAlbum = caption || (deps.resolveDefaultAlbum ? undefined : deps.defaultAlbum);
+    const admitted = messageId ? deps.captures?.claimCapture(messageId, targetId, knownAlbum) : undefined;
     if (admitted && admitted.targetId !== targetId) {
       deps.logger.info('backfill: replay belongs to another destination; ignored');
       return true;

@@ -38,7 +38,7 @@ export class CaptureStore {
     return row.value || null;
   }
 
-  acceptsZip(messageId: string, timestampSeconds: number): boolean {
+  acceptsSubmission(messageId: string, timestampSeconds: number): boolean {
     if (this.get(messageId)) return true;
     const cutoff = this.legacyZipCutover;
     return cutoff === null || (Number.isFinite(timestampSeconds) && timestampSeconds * 1000 > cutoff);

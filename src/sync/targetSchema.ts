@@ -8,6 +8,11 @@ export function migrateTargets(db: Database.Database): void {
     for (const name of tables) {
       const columns = db.prepare(`PRAGMA table_info(${name})`).all() as { name: string }[];
       if (columns.some((c) => c.name === 'target_id')) continue;
+      // Old ZIP submissions have no receipts, even when every imported row
+      // was later dropped. Set the cutover for every legacy media schema,
+      // atomically with migration, rather than inferring history from rows.
+      db.exec('CREATE TABLE IF NOT EXISTS capture_metadata (key TEXT PRIMARY KEY, value INTEGER NOT NULL)');
+      db.prepare("INSERT OR IGNORE INTO capture_metadata VALUES ('legacy_zip_cutover', ?)").run(Date.now());
       const definitions = name === 'synced'
         ? 'group_jid TEXT NOT NULL, immich_asset_id TEXT, status TEXT NOT NULL, created_at INTEGER NOT NULL, captured_at INTEGER'
         : `group_jid TEXT NOT NULL, album_name TEXT NOT NULL, file_path TEXT NOT NULL,

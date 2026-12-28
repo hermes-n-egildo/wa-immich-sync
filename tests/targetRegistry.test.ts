@@ -1,6 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { TargetRegistry } from '../src/immich/targetRegistry.ts';
 import type { RoutingConfig } from '../src/routing.ts';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 
 const routing: RoutingConfig = { files: [], routes: new Map(), targets: new Map([['alice', 'alice-key'], ['bob', 'bob-key']]) };
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
@@ -48,4 +50,25 @@ it('still aborts a stalled upload at its configured deadline', async () => {
   const result = new TargetRegistry('http://fixture.test', routing).get('alice').uploadBlob(new Blob(['video']), meta)
     .then(() => 'unexpected', () => 'expired');
   await vi.advanceTimersByTimeAsync(1000); expect(await result).toBe('expired');
+});
+
+it.each(['upload', 'metadata'])('rejects %s redirects without sending any request to the redirect destination', async (operation) => {
+  const received: string[] = [];
+  const destination = createServer((req, res) => { received.push(req.url!); req.resume(); res.end('{}'); });
+  const origin = createServer((req, res) => {
+    req.resume(); req.on('end', () => {
+      res.writeHead(307, { location: `http://127.0.0.1:${(destination.address() as { port: number }).port}/capture` }); res.end();
+    });
+  });
+  destination.listen(0, '127.0.0.1'); await once(destination, 'listening');
+  origin.listen(0, '127.0.0.1'); await once(origin, 'listening');
+  try {
+    const client = new TargetRegistry(`http://127.0.0.1:${(origin.address() as { port: number }).port}`, routing).get('alice');
+    await expect(operation === 'upload' ? client.uploadBlob(new Blob(['synthetic-media']), meta) : client.ping()).rejects.toThrow();
+    expect(received).toEqual([]);
+  } finally {
+    await Promise.all([origin, destination].map((server) => new Promise<void>((resolve, reject) => {
+      server.close((err) => err ? reject(err) : resolve()); server.closeAllConnections();
+    })));
+  }
 });

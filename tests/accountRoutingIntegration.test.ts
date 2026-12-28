@@ -67,10 +67,10 @@ function ingress(state: ReturnType<typeof stores>, route = routing()) {
 }
 const message = (jid: string, id: string) => ({ key: { remoteJid: jid, id } }) as WAMessage;
 const sock = {} as Parameters<ReturnType<typeof createIngest>['ingest']>[0];
-function drain(state: ReturnType<typeof stores>, route = routing()) {
+function drain(state: ReturnType<typeof stores>, route = routing(), now = Date.now) {
   const registry = new TargetRegistry(url, route);
   return startDrain({ outbox: state.outbox, getImmich: (id) => registry.get(id), logger, batchSize: 10,
-    baseBackoffMs: 10, maxBackoffMs: 100, autoStart: false });
+    baseBackoffMs: 10, maxBackoffMs: 100, autoStart: false, now });
 }
 it('persists both destinations across restart and uses separate headers and album caches on the same server', async () => {
   let state = stores(); const { ingest, extract } = ingress(state);
@@ -90,12 +90,13 @@ it('persists both destinations across restart and uses separate headers and albu
 it('keeps failed-account media and retries it without preventing another account from completing', async () => {
   failAlice = true; const state = stores(); const { ingest } = ingress(state);
   await ingest.ingest(sock, message('111@g.us', 'ALICE')); await ingest.ingest(sock, message('222@g.us', 'BOB'));
-  const [alicePath] = state.outbox.allFilePaths(); const worker = drain(state);
+  let clock = 10_000;
+  const [alicePath] = state.outbox.allFilePaths(); const worker = drain(state, routing(), () => clock);
   expect(await worker.tickAt(10_000)).toEqual({ uploaded: 1, deferred: 1, dropped: 0 });
   expect(state.outbox.has('111@g.us:ALICE', 'alice')).toBe(true); expect(existsSync(alicePath!)).toBe(true);
   expect(state.dedup.has('222@g.us:BOB', 'bob')).toBe(true);
   expect(state.outbox.snapshot().lastError).not.toContain('alice-key');
-  failAlice = false; expect((await worker.tickAt(20_000)).uploaded).toBe(1); expect(state.outbox.depth()).toBe(0);
+  failAlice = false; clock = 20_000; expect((await worker.tick()).uploaded).toBe(1); expect(state.outbox.depth()).toBe(0);
 });
 it('allows a healthy account to finish while another request is still pending', async () => {
   const state = stores(); const { ingest } = ingress(state);
@@ -185,12 +186,12 @@ it.each(['v2', 'v4'])('files into the authenticated owner’s album when another
 it('retains media and sends no album writes when the routed key lacks ownership permission', async () => {
   denyIdentity = true;
   const state = stores(); await ingress(state).ingest.ingest(sock, message('111@g.us', 'ALICE'));
-  const worker = drain(state);
+  let clock = 10_000; const worker = drain(state, routing(), () => clock);
   expect((await worker.tickAt(10_000)).deferred).toBe(1);
   expect(seen.some((r) => r.path.startsWith('/api/albums'))).toBe(false);
   expect(state.outbox.depth()).toBe(1); expect(existsSync(state.outbox.allFilePaths()[0]!)).toBe(true);
-  denyIdentity = false;
-  expect((await worker.tickAt(20_000)).uploaded).toBe(1);
+  denyIdentity = false; clock = 20_000;
+  expect((await worker.tick()).uploaded).toBe(1);
   expect(state.outbox.depth()).toBe(0);
 });
 

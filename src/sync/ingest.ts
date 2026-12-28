@@ -21,7 +21,7 @@ export interface IngestDeps {
   config: AppConfig;
   routes?: ReadonlyMap<string, AccountRoute>;
   dedup: Pick<DedupStore, 'hasAnyTarget'>;
-  outbox: Pick<OutboxStore, 'has' | 'hasAnyTarget' | 'enqueue' | 'getCapture' | 'claimCapture'>;
+  outbox: Pick<OutboxStore, 'has' | 'hasAnyTarget' | 'enqueue' | 'getCapture' | 'claimCapture' | 'acceptsLiveCapture'>;
   /** Directory staged media is written to. */
   outboxDir: string;
   logger: IngestLogger;
@@ -54,6 +54,7 @@ export type IngestOutcome =
   | 'skipped-not-whitelisted'
   | 'skipped-no-media'
   | 'skipped-dedup'
+  | 'skipped-cutover'
   | 'queued'
   | 'error';
 
@@ -108,6 +109,10 @@ export function createIngest(deps: IngestDeps) {
     if (rawId && (known(`${jid}:${rawId}`) || (previous && previous.targetId !== targetId))) {
       deps.logger.debug?.({ messageId: `${jid}:${rawId}` }, 'dedup skip (pre-download)');
       return 'skipped-dedup';
+    }
+    if (deps.routes && !deps.outbox.acceptsLiveCapture(`${jid}:${rawId}`, Number(m.messageTimestamp ?? 0), targetId)) {
+      deps.logger.warn({ messageId: `${jid}:${rawId}`, targetId }, 'unrecognized pre-upgrade media skipped for new account; resend as a fresh message for this account');
+      return 'skipped-cutover';
     }
 
     const active = { jid, controller: new AbortController() };

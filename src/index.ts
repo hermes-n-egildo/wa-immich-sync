@@ -418,8 +418,8 @@ async function main(): Promise<void> {
           outboxDir,
           logger,
           targetId: zipRoute?.target,
-          defaultAlbum: backfillDefaultAlbum,
-          resolveDefaultAlbum: () => admittedAlbum,
+          defaultAlbum: routing ? zipRoute?.album ?? config.singleAlbumName ?? 'WhatsApp Backfill' : backfillDefaultAlbum,
+          resolveDefaultAlbum: routing ? undefined : () => admittedAlbum,
           serializeImport: serializeZipImport,
         }), 'backfill task failed');
         return;

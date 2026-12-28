@@ -279,6 +279,8 @@ accounts, including work arriving after another upload stalls. Asset uploads
 have a 15-minute deadline; set `IMMICH_UPLOAD_TIMEOUT_MS` to a positive number of
 milliseconds for large videos or slow links. Metadata requests keep a 30-second
 deadline. `npm run status` includes pending and synced counts by target.
+Use the canonical `IMMICH_URL`: routed requests reject HTTP redirects, retaining
+uploads for retry without forwarding credentials or media to another location.
 Reaction retries show the original capture’s account status while the group is
 still authorized, even if its route later selects another owner.
 
@@ -298,13 +300,20 @@ used as a fallback. Turning routing off likewise retains non-default queued rows
 Existing login data is unchanged by this migration.
 
 Old folder/ZIP imports store content digests without a WhatsApp submission ID.
-If any imported content already exists at upgrade, the bridge records a durable
-ZIP cutover time. In routing mode, an unrecognized ZIP submission must have a
+Every legacy media-schema upgrade records a durable ZIP cutover time, including
+empty databases: old imports may have been uploaded and later dropped without
+leaving a local row. In routing mode, an unrecognized ZIP submission must have a
 WhatsApp timestamp strictly after that time; older or undated submissions are
 rejected before download with a request to send a fresh ZIP message. This applies
 even when routing is enabled on a later restart. Known receipts keep their
 original target. `npm run status` shows the cutover. Send a fresh ZIP after the
 upgrade to confirm its intended owner; exported photos may still be old.
+Unrecognized live media from before that cutover (or missing a timestamp) also
+cannot enter a non-default account: a terminal drop may have erased its legacy
+row. Send it as a fresh message for the new owner. The original `default` owner
+can still recover older live media; known receipts retain their original owner.
+The status command opens an existing media database read-only and supports both
+schemas; inspecting it does not migrate or disrupt a running legacy daemon.
 
 Folder imports select a destination explicitly when more than one target exists:
 

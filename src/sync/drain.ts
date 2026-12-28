@@ -147,14 +147,14 @@ export function startDrain(deps: DrainDeps) {
   // so new work for idle accounts is not held behind another account's HTTP wait.
   const activeTargets = new Map<string, Promise<void>>();
 
-  function deferRow(row: OutboxRow, at: number, err: unknown, tally: DrainTally): void {
+  function deferRow(row: OutboxRow, err: unknown, tally: DrainTally): void {
     const message = deps.getImmich ? 'Target upload unavailable; queued for retry' : errMessage(err);
     const delay = backoffDelayMs(row.attempts, {
       baseMs: deps.baseBackoffMs,
       maxMs: deps.maxBackoffMs,
       jitterRatio: 0.2,
     });
-    deps.outbox.defer(row.messageId, message, at + delay, row.targetId);
+    deps.outbox.defer(row.messageId, message, now() + delay, row.targetId);
     tally.deferred += 1;
     deps.logger.warn(
       { targetId: row.targetId ?? 'default', messageId: row.messageId, attempts: row.attempts + 1, retryInMs: delay, err: message },
@@ -180,18 +180,18 @@ export function startDrain(deps: DrainDeps) {
         const status = await stageFileStatus(row.filePath);
 
         if (status.kind === 'error') {
-          deferRow(row, at, status.err, tally);
+          deferRow(row, status.err, tally);
           continue;
         }
 
         if (status.kind === 'outage') {
-          deferRow(row, at, new Error('staged directory missing'), tally);
+          deferRow(row, new Error('staged directory missing'), tally);
           continue;
         }
 
         if (status.kind === 'terminal') {
           if (row.attempts < dropAfterAttempts) {
-            deferRow(row, at, new Error(status.reason), tally);
+            deferRow(row, new Error(status.reason), tally);
             continue;
           }
           // A directory-wide outage can make every row in the batch look
@@ -206,7 +206,7 @@ export function startDrain(deps: DrainDeps) {
         try {
           blob = await openAsBlob(row.filePath, { type: row.mimeType });
         } catch (err) {
-          deferRow(row, at, err, tally);
+          deferRow(row, err, tally);
           continue;
         }
 
@@ -254,7 +254,7 @@ export function startDrain(deps: DrainDeps) {
             'synced',
           );
         } catch (err) {
-          deferRow(row, at, err, tally);
+          deferRow(row, err, tally);
         }
       }
     };

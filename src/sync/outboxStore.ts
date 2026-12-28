@@ -91,7 +91,12 @@ export class OutboxStore {
   get legacyZipCutover(): number | null { return this.captures.legacyZipCutover; }
 
   acceptsZip(messageId: string, timestampSeconds: number): boolean {
-    return this.captures.acceptsZip(messageId, timestampSeconds);
+    return this.captures.acceptsSubmission(messageId, timestampSeconds);
+  }
+
+  /** Unrecorded legacy captures may already belong to the original owner. */
+  acceptsLiveCapture(messageId: string, timestampSeconds: number, targetId: string): boolean {
+    return targetId === 'default' || this.captures.acceptsSubmission(messageId, timestampSeconds);
   }
 
   getCapture(messageId: string) { return this.captures.get(messageId); }
