@@ -12,6 +12,7 @@ import { OutboxStore } from '../src/sync/outboxStore.ts';
 import { createIngest } from '../src/sync/ingest.ts';
 import { importFolder } from '../src/sync/importFolder.ts';
 import { startDrain } from '../src/sync/drain.ts';
+import { loadRoutingConfig } from '../src/routing.ts';
 import { TargetRegistry } from '../src/immich/targetRegistry.ts';
 import { ReactionStore, createReactor } from '../src/sync/reactions.ts';
 import type { RoutingConfig } from '../src/routing.ts';
@@ -48,6 +49,7 @@ beforeEach(async () => {
   url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
 afterEach(async () => {
+  vi.unstubAllEnvs();
   heldAlice?.(); server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve()));
   for (const db of databases) if (db.open) db.close(); rmSync(dir, { recursive: true, force: true });
 });
@@ -225,4 +227,41 @@ it.each([1, 10])('schedules later healthy work while another target is stalled (
     expect(state.outbox.has('111@g.us:HOLD-ALICE', 'alice')).toBe(true);
     expect(seen.filter((r) => r.key === 'alice-key' && r.path === '/api/assets')).toHaveLength(1);
   } finally { heldAlice?.(); heldAlice = undefined; await worker.stop(); }
+});
+
+
+it('rewrites reaction retries using the captured destination even after route reassignment and queue cleanup', async () => {
+  const state = stores(); await ingress(state).ingest.ingest(sock, message('111@g.us', 'REACTION'));
+  await drain(state).tickAt(10_000);
+  const store = new ReactionStore(state.db, { captured: 'wait', stored: 'done' });
+  const key = { remoteJid: '111@g.us', id: 'REACTION' };
+  store.add('111@g.us:REACTION', key, Date.now(), 'alice');
+  expect(store.next(Date.now(), ['111@g.us'])).toMatchObject({ stage: 'stored' });
+  store.remove('111@g.us:REACTION');
+  const reactor = createReactor({ store, logger, targetForGroup: () => 'bob' });
+  try {
+    const socket = { ws: { isOpen: true, on: vi.fn(), off: vi.fn() }, relayMessage: vi.fn() } as never;
+    reactor.connect(socket, ['111@g.us']);
+    expect(reactor.updateOutgoing({ reactionMessage: { key, text: 'wait' } }).reactionMessage?.text).toBe('done');
+    reactor.setGroups(socket, []);
+    expect(reactor.updateOutgoing({ reactionMessage: { key, text: 'wait' } }).reactionMessage?.text).toBe('');
+  } finally { reactor.stop(); }
+});
+
+
+it('loads a healthy account and captures both destinations when another key file is missing', async () => {
+  writeFileSync(join(dir, 'bob.key'), 'bob-key', { mode: 0o600 });
+  const configFile = join(dir, 'routing.json');
+  writeFileSync(configFile, JSON.stringify({ version: 1,
+    targets: { alice: { apiKeyFile: 'missing.key' }, bob: { apiKeyFile: 'bob.key' } },
+    routes: { '111@g.us': { target: 'alice' }, '222@g.us': { target: 'bob' } },
+  }));
+  vi.stubEnv('IMMICH_ROUTING_FILE', configFile);
+  const configured = loadRoutingConfig()!; const state = stores(); const { ingest } = ingress(state, configured);
+  await ingest.ingest(sock, message('111@g.us', 'MISSING-KEY'));
+  await ingest.ingest(sock, message('222@g.us', 'HEALTHY'));
+  expect(await drain(state, configured).tickAt(10_000)).toEqual({ uploaded: 1, deferred: 1, dropped: 0 });
+  expect(seen.every((r) => r.key === 'bob-key')).toBe(true);
+  expect(state.outbox.has('111@g.us:MISSING-KEY', 'alice')).toBe(true);
+  expect(existsSync(state.outbox.allFilePaths()[0]!)).toBe(true);
 });

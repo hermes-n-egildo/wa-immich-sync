@@ -28,6 +28,7 @@ console.log('---------------------');
 console.log('Total synced assets:', dedup.count());
 console.log('Synced by target:', dedup.countByTarget());
 console.log('Pending by target:', outbox.countByTarget());
+if (outbox.legacyZipCutover !== null) console.log('Legacy ZIP cutover:', new Date(outbox.legacyZipCutover).toISOString());
 
 const last = dedup.lastSyncedAt();
 console.log('Last synced at:     ', last ? new Date(last).toISOString() : 'never');

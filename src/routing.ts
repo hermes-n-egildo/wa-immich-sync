@@ -18,7 +18,8 @@ const schema = z.object({
 
 export interface AccountRoute { target: string; album?: string; backfill?: boolean }
 export interface RoutingConfig {
-  targets: ReadonlyMap<string, string>;
+  targets: ReadonlyMap<string, string | undefined>;
+  unavailableTargets?: ReadonlyMap<string, string>;
   files: string[];
   routes: ReadonlyMap<string, AccountRoute>;
 }
@@ -73,12 +74,18 @@ export function loadRoutingConfig(): RoutingConfig | undefined {
       throw new Error('missing target');
     }
     // Validate structure and every reference before reading any credential.
+    const unavailableTargets = new Map<string, string>();
     const credentials = new Map(targets.map(([id, t]) => {
-      const key = readBounded(resolve(dirname(path), t.apiKeyFile), 4096, true).trim();
-      if (!key || /[\r\n\0]/.test(key)) throw new Error('invalid key');
-      return [id, key] as const;
+      try {
+        const key = readBounded(resolve(dirname(path), t.apiKeyFile), 4096, true).trim();
+        if (!key || /[\r\n\0]/.test(key)) throw new Error('invalid key');
+        return [id, key] as const;
+      } catch {
+        unavailableTargets.set(id, 'Private key file unavailable or invalid');
+        return [id, undefined] as const;
+      }
     }));
-    return { targets: credentials, routes: new Map(routes), files: [resolve(path), ...targets.map(([, t]) => resolve(dirname(path), t.apiKeyFile))] };
+    return { targets: credentials, unavailableTargets, routes: new Map(routes), files: [resolve(path), ...targets.map(([, t]) => resolve(dirname(path), t.apiKeyFile))] };
   } catch {
     throw new Error('Invalid IMMICH_ROUTING_FILE or account key file; check schema, exact group JIDs, references and private readable key files');
   }

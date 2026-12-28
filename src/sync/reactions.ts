@@ -131,6 +131,12 @@ export class ReactionStore {
       );
   }
 
+  /** Retries follow the same original owner as the normal reaction worker. */
+  captureTarget(messageId: string): string | undefined {
+    return (this.db.prepare(`SELECT target_id FROM wa_capture_destinations WHERE message_id = ?
+      UNION ALL SELECT target_id FROM reaction_queue WHERE message_id = ? LIMIT 1`).get(messageId, messageId) as { target_id: string } | undefined)?.target_id;
+  }
+
   /** The upload has finished, so `stored` is shown in place of `captured`. */
   showsStored(messageId: string, targetId?: string): boolean {
     if (!this.emojis.stored) return false;
@@ -497,9 +503,10 @@ export function createReactor(deps: ReactorDeps) {
       let text: string | undefined = '';
       if (link.groupJids.has(remoteJid)) {
         attempt(() => {
-          const targetId = deps.targetForGroup?.(remoteJid);
           const messageId = `${remoteJid}:${id}`;
-          text = deps.targetForGroup && !targetId ? '' : store.showsStored(messageId, targetId) ? emojis.stored
+          const currentTarget = deps.targetForGroup?.(remoteJid);
+          const targetId = store.captureTarget(messageId) ?? currentTarget;
+          text = deps.targetForGroup && !currentTarget ? '' : store.showsStored(messageId, targetId) ? emojis.stored
             : !deps.targetForGroup || (targetId && store.hasPending(messageId, targetId)) ? emojis.captured : '';
         }, 'could not check whether a reaction is out of date');
       }

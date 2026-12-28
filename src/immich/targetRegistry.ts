@@ -1,8 +1,10 @@
+import { getImmichUploadTimeoutMs } from '../config.ts';
 import { ImmichClient } from './client.ts';
 import type { RoutingConfig } from '../routing.ts';
 
 /** One shared server, separate clients/headers/album caches for every owner. */
 export class TargetRegistry {
+  private readonly uploadTimeoutMs = getImmichUploadTimeoutMs();
   private readonly clients = new Map<string, ImmichClient>();
   constructor(private readonly url: string, private readonly routing: RoutingConfig) {}
 
@@ -12,7 +14,9 @@ export class TargetRegistry {
     let client = this.clients.get(targetId);
     if (!client) {
       client = new ImmichClient({ baseUrl: this.url, apiKey: key, ownedAlbumsOnly: true,
-        fetchImpl: (input, init) => fetch(input, { ...init, signal: AbortSignal.timeout(30_000) }),
+        fetchImpl: (input, init) => fetch(input, { ...init, signal: AbortSignal.timeout(
+          init?.method === 'POST' && init.body instanceof FormData ? this.uploadTimeoutMs : 30_000,
+        ) }),
       });
       this.clients.set(targetId, client);
     }

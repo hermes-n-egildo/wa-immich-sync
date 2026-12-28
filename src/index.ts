@@ -46,6 +46,9 @@ async function main(): Promise<void> {
   process.umask(0o077);
 
   const routing = loadRoutingConfig();
+  for (const [targetId, reason] of routing?.unavailableTargets ?? []) {
+    logger.warn({ targetId, reason }, 'Target unavailable; capture continues and uploads remain queued');
+  }
   const config = loadConfig(routing ? [...routing.routes.keys()] : undefined);
   if (routing) config.backfillGroupJid = undefined; // ZIP authorization comes from each exact route.
   const { immichUrl, immichApiKey } = loadImmichEnv(!routing);
@@ -409,6 +412,7 @@ async function main(): Promise<void> {
           : backfillAlbumKnown ? Promise.resolve(backfillDefaultAlbum) : firstBackfillAlbum;
         background(handleBackfillMessage(zipRequests, m, {
           captures: outbox,
+          enforceZipCutover: !!routing,
           outbox,
           dedup,
           outboxDir,

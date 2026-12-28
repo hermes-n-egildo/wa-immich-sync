@@ -30,3 +30,18 @@ it('persists the explicit import target and allows the same bytes for another ow
     { target_id: 'alice', album_name: 'Old Photos' }, { target_id: 'bob', album_name: 'Old Photos' },
   ]); } finally { db.close(); }
 });
+
+
+it.each([
+  ['none', '', [], ''],
+  ['single', 'Personal', [], 'Personal'],
+  ['per-group', '', [], 'WhatsApp Import'],
+  ['none', '', ['--album', 'Explicit'], 'Explicit'],
+  ['single', 'Personal', ['--album', ''], ''],
+])('honors routed CLI album mode %s and explicit override', (mode, single, flags, album) => {
+  execFileSync(process.execPath, [...command(), '--target', 'bob', ...flags], {
+    env: { ...env, ALBUM_MODE: mode, SINGLE_ALBUM_NAME: single }, timeout: 10_000,
+  });
+  const db = openDb(env.DEDUP_DB!);
+  try { expect(db.prepare('SELECT album_name FROM outbox').get()).toEqual({ album_name: album }); } finally { db.close(); }
+});

@@ -25,13 +25,13 @@ import { warnIfExposed } from '../src/util/access.ts';
  *   npx tsx scripts/import-export.ts <folder> [--album "Album Name"]
  */
 
-function pickAlbumName(routedAlbum?: string): string {
+function pickAlbumName(routedGroups?: string[]): string {
   const flag = process.argv.indexOf('--album');
-  if (flag !== -1 && process.argv[flag + 1]) return process.argv[flag + 1];
-  if (routedAlbum !== undefined) return routedAlbum;
-  const config = loadConfig();
+  if (flag !== -1 && process.argv[flag + 1] !== undefined) return process.argv[flag + 1];
+  const config = loadConfig(routedGroups);
   if (config.albumMode === 'single') return config.singleAlbumName ?? 'WhatsApp';
   if (config.albumMode === 'none') return '';
+  if (routedGroups) return 'WhatsApp Import';
   const first = config.whitelist[0];
   return first && !first.includes('@') ? first : 'WhatsApp Import';
 }
@@ -51,7 +51,7 @@ async function main(): Promise<void> {
   const targetId = flag >= 0 ? process.argv[flag + 1] : routing?.targets.size === 1 ? [...routing.targets.keys()][0] : undefined;
   if (routing && (!targetId || !routing.targets.has(targetId))) throw new Error('Import requires --target with a configured account ID');
   if (!routing && targetId && targetId !== 'default') throw new Error('Unknown import target');
-  const albumName = pickAlbumName(routing ? 'WhatsApp Import' : undefined);
+  const albumName = pickAlbumName(routing ? [...routing.routes.keys()] : undefined);
   const outboxDir = getOutboxDir();
   // Same overlap guard the daemon enforces at startup (src/index.ts) — reused
   // from config.ts so this script and the daemon cannot drift apart. Without

@@ -244,6 +244,10 @@ Mount the config and key files read-only into the existing container, outside
 For bind-mounted secrets, the container's UID must be able to read them; some
 Compose secret mounts have world-readable defaults, which this loader rejects.
 Use a mode-preserving private bind mount or configure the mount permissions.
+A missing, unreadable, exposed or invalid key makes only that target unavailable;
+its media stays pinned and queued while healthy accounts start and drain. Logs
+identify the target with a sanitized reason. Fix the file and restart to reload
+keys. Invalid routing structure or unknown target references still stop startup.
 
 The routing file replaces `WHITELIST_GROUPS`, `IMMICH_API_KEY` and the global
 `BACKFILL_GROUP_JID`. Other settings, including media types, backfill history,
@@ -271,7 +275,12 @@ fresh ZIP message to intentionally import the same content for another owner.
 Explicit ZIP/folder imports
 remain deduplicated per target. Each target has its own credentials and album cache;
 a rejected/missing account retains its files and retries without blocking healthy
-accounts. `npm run status` includes pending and synced counts by target.
+accounts, including work arriving after another upload stalls. Asset uploads
+have a 15-minute deadline; set `IMMICH_UPLOAD_TIMEOUT_MS` to a positive number of
+milliseconds for large videos or slow links. Metadata requests keep a 30-second
+deadline. `npm run status` includes pending and synced counts by target.
+Reaction retries show the original capture’s account status while the group is
+still authorized, even if its route later selects another owner.
 
 **Keep target IDs tied to the same Immich owner permanently.** Rotate a key only
 for that same owner. Use a new target ID for a different account; changing the key
@@ -287,6 +296,15 @@ key for the original owner, even if all new group routes use other target IDs.
 Without it, old queued rows remain retained and deferred; no other account is
 used as a fallback. Turning routing off likewise retains non-default queued rows.
 Existing login data is unchanged by this migration.
+
+Old folder/ZIP imports store content digests without a WhatsApp submission ID.
+If any imported content already exists at upgrade, the bridge records a durable
+ZIP cutover time. In routing mode, an unrecognized ZIP submission must have a
+WhatsApp timestamp strictly after that time; older or undated submissions are
+rejected before download with a request to send a fresh ZIP message. This applies
+even when routing is enabled on a later restart. Known receipts keep their
+original target. `npm run status` shows the cutover. Send a fresh ZIP after the
+upgrade to confirm its intended owner; exported photos may still be old.
 
 Folder imports select a destination explicitly when more than one target exists:
 

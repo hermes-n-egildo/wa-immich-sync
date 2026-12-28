@@ -189,3 +189,10 @@ export function getDrainSettings(): {
     maxDropsPerTick: intEnv('DRAIN_MAX_DROPS_PER_TICK', 5),
   };
 }
+
+
+/** Routed asset POST deadline; metadata calls have a separate short deadline. */
+export function getImmichUploadTimeoutMs(): number {
+  ensureDotenv();
+  return Math.min(intEnv('IMMICH_UPLOAD_TIMEOUT_MS', 15 * 60_000), 2_147_483_647);
+}

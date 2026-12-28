@@ -88,6 +88,12 @@ export class OutboxStore {
     this.captures = new CaptureStore(db);
   }
 
+  get legacyZipCutover(): number | null { return this.captures.legacyZipCutover; }
+
+  acceptsZip(messageId: string, timestampSeconds: number): boolean {
+    return this.captures.acceptsZip(messageId, timestampSeconds);
+  }
+
   getCapture(messageId: string) { return this.captures.get(messageId); }
 
   claimCapture(messageId: string, targetId: string, albumName?: string) {

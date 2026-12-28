@@ -42,7 +42,9 @@ it.each(['{"version":1,"version":1,"targets":{},"routes":{}}',
   writeFileSync(join(dir, 'routing.json'), text); expect(() => loadRoutingConfig()).toThrow('Invalid');
 });
 it.each([0o644, 0o640])('rejects exposed secrets (%s)', (mode) => {
-  save(); chmodSync(join(dir, 'alice.key'), mode); expect(() => loadRoutingConfig()).toThrow('private readable');
+  save(); chmodSync(join(dir, 'alice.key'), mode);
+  expect(loadRoutingConfig()!.targets.get('alice')).toBeUndefined();
+  expect(loadRoutingConfig()!.targets.get('bob')).toBe('bob-synthetic-key');
 });
 it('never prints config contents or key values on invalid input', () => {
   save({ ...settings(), secret: 'DO-NOT-PRINT' });
@@ -52,7 +54,16 @@ it('never prints config contents or key values on invalid input', () => {
 });
 it('rejects missing, empty and oversized files and invalid references', () => {
   expect(() => loadRoutingConfig()).toThrow();
-  save(); writeFileSync(join(dir, 'alice.key'), ''); expect(() => loadRoutingConfig()).toThrow();
-  writeFileSync(join(dir, 'alice.key'), 'a'.repeat(4097)); expect(() => loadRoutingConfig()).toThrow();
+  save(); writeFileSync(join(dir, 'alice.key'), ''); expect(loadRoutingConfig()!.targets.get('alice')).toBeUndefined();
+  writeFileSync(join(dir, 'alice.key'), 'a'.repeat(4097)); expect(loadRoutingConfig()!.targets.get('alice')).toBeUndefined();
   writeFileSync(join(dir, 'routing.json'), ' '.repeat(1_048_577)); expect(() => loadRoutingConfig()).toThrow();
+});
+
+
+it('keeps healthy accounts configured when another key is unavailable', () => {
+  save(); rmSync(join(dir, 'alice.key'));
+  const routing = loadRoutingConfig()!;
+  expect(routing.targets.has('alice')).toBe(true);
+  expect(routing.targets.get('alice')).toBeUndefined();
+  expect(routing.targets.get('bob')).toBe('bob-synthetic-key');
 });
