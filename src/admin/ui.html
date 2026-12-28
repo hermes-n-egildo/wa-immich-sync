@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WhatsApp to Immich · Accounts</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+<body>
+<header><a class="brand" href="/">WhatsApp <span aria-hidden="true">↗</span> Immich</a><span id="connection">Connecting…</span></header>
+<main>
+  <div class="intro"><div><h1>A place for everyone’s photos.</h1><p>Choose whose library receives each WhatsApp group.</p></div><button id="show-add">Add user</button></div>
+  <div id="message" role="status" aria-live="polite" hidden></div>
+  <aside id="pending" hidden><div><strong>Changes saved. Ready to apply.</strong><p>Restart the bridge to use these settings. Your WhatsApp pairing stays connected to this installation.</p></div><button id="apply">Apply and restart</button></aside>
+  <section id="add-panel" class="panel" hidden aria-labelledby="add-title">
+    <h2 id="add-title">Add an Immich user</h2><p>Create a key in that person’s Immich account. We’ll check which account it belongs to.</p>
+    <form id="add-user"><label>Name<input name="name" required maxlength="100" autocomplete="off" placeholder="e.g. Alex"></label><label>Immich API key<input name="apiKey" type="password" required maxlength="4096" autocomplete="new-password" spellcheck="false"></label><p class="help">Key permissions: user.read, asset.upload, album.read, album.create, albumAsset.create. Keys are never shown after saving.</p><div class="actions"><button>Add user</button><button type="button" class="secondary" id="cancel-add">Cancel</button></div></form>
+  </section>
+  <section aria-labelledby="users-title"><div class="section-title"><h2 id="users-title">Users</h2><button class="secondary" id="refresh">Refresh</button></div><div id="users" class="users"><p>Loading users…</p></div></section>
+  <div class="route-layout">
+    <section aria-labelledby="routes-title"><h2 id="routes-title">Group destinations</h2><p>A group sends photos to one user. Several groups can share a user.</p><div id="routes"></div></section>
+    <section class="panel" aria-labelledby="route-title"><h2 id="route-title">Connect a group</h2><form id="route-form">
+      <label>WhatsApp group<input name="jid" required list="group-options" placeholder="Choose a group or enter its exact ID" autocomplete="off" pattern="[0-9]+(-[0-9]+)?@g\.us"><datalist id="group-options"></datalist></label>
+      <p class="help" id="groups-help">Groups appear after WhatsApp connects. You can also paste an exact ID ending in @g.us.</p>
+      <label>Send to<select name="target" required><option value="">Choose a user</option></select></label>
+      <label>Album<select name="albumMode"><option value="default">Use bridge album setting</option><option value="named">Choose an album name</option><option value="none">No album</option></select></label>
+      <label id="album-label" hidden>Album name<input name="album" maxlength="500"></label>
+      <label class="check"><input type="checkbox" name="backfill">Allow chat-export ZIP imports</label><p class="help">Enable only for a trusted group: every member can submit an archive.</p>
+      <button>Save group</button>
+    </form></section>
+  </div>
+  <footer>Removing a user pauses their uploads and group captures. Queued photos and the original account identity are kept, so you can restore them later.</footer>
+</main>
+<dialog id="key-dialog"><form id="rotate-key"><h2>Replace API key</h2><p id="key-user"></p><p>Use another key from the same Immich account.</p><p id="key-error" role="alert" hidden></p><label>New API key<input name="apiKey" type="password" required maxlength="4096" autocomplete="new-password" spellcheck="false"></label><div class="actions"><button>Save key</button><button type="button" class="secondary" id="cancel-key">Cancel</button></div></form></dialog>
+</body></html>

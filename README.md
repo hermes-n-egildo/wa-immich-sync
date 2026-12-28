@@ -17,6 +17,7 @@ pushes every new image/video to Immich. Uploads are idempotent, so it is safe to
 
 ## Features
 
+- Optional password-protected account and group management UI
 - Live sync of images/videos from any number of whitelisted groups
 - One Immich album per group (or a single album, or none)
 - Whitelist groups by **name or JID**
@@ -206,6 +207,95 @@ for conflicting renames within one second. Reactions wait for the next reconnect
 unless a newer matching rename confirms the name on this connection. A group that
 did not match when the connection opened is picked up at the next reconnect. Files
 that come from a chat export get no reactions.
+
+## Account management UI
+
+The optional admin page manages existing Immich accounts and their WhatsApp groups.
+Click **Add user**, enter a name and that person's Immich API key, choose their group
+and album, then click **Apply and restart**. The same WhatsApp pairing is reused.
+Click **Refresh** after adding the bot to a new group; the list comes from the running
+connection, without opening another linked device. Exact group IDs can also be pasted.
+Create Immich accounts themselves in Immich first. This page connects them to the bridge.
+
+**Remove user** pauses that user's uploads and new captures after applying. Their queued
+media, group reservations, original identity and private key stay on disk. **Restore user**
+resumes them. **Disconnect** stops new captures from a group; already-queued work still
+uploads to its original owner unless that owner is removed too. Changing a group's owner
+requires confirmation and affects only new captures. The UI never deletes queued photos
+or reuses a removed user's identity. **Replace key** verifies the same Immich owner before
+accepting a replacement; a key for another owner must be added as a separate user.
+
+### Enable the page
+
+The UI is off by default. Prepare a strong password file without printing its contents:
+
+```bash
+mkdir -p secrets
+chmod 700 secrets
+umask 077
+openssl rand -hex 32 > secrets/admin-password
+chmod 600 secrets/admin-password
+```
+
+Save the generated password in your password manager. Keep the file outside Git. The
+service UID must be able to read it; exposed files are refused. Do not put the password
+inside the writable account-config directory. For a local Node process, set:
+
+```dotenv
+ADMIN_PASSWORD_FILE=./secrets/admin-password
+IMMICH_ROUTING_FILE=./data/admin/routing.json
+# Optional; these are the defaults:
+ADMIN_HOST=127.0.0.1
+ADMIN_PORT=8787
+```
+
+Use a dedicated writable directory for routing, mode `0700`, separate from the WhatsApp
+auth, outbox and database paths. It holds the private `0600` routing file and generated
+key files. Treat it as credential-bearing backup material. The entire directory must be
+writable, because saves use atomic replacement. Do not mount just `routing.json` read-only
+when enabling the UI. Existing routing files and externally mounted read-only keys work;
+make the routing directory private and writable first. The UI never overwrites external
+key files. Same-owner key replacement creates a new private file inside this directory.
+Retired key files are kept as private recovery material; revoke obsolete API keys in
+Immich when they are no longer needed.
+
+For Docker, the optional override sets the container listener and password mount:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.admin.yml up -d --build
+```
+
+It publishes **only `127.0.0.1:8787` on the Docker host**. Open `http://localhost:8787`
+on that host, or use an SSH tunnel from your computer. Sign in as **admin** with the
+password from the file. Use a private HTTPS reverse proxy for access from another
+machine, set `ADMIN_ORIGIN` to its exact origin such as `https://photos-admin.example.test`
+(no trailing slash), and forward the Authorization header. Expose no public plain-HTTP
+port: the password and submitted Immich keys require HTTPS or a tunnel beyond loopback.
+Remote hostnames are refused until `ADMIN_ORIGIN` is configured. No external assets,
+analytics or API-key values are returned by the page.
+
+On first start, if the routing file is absent, existing `IMMICH_API_KEY` and exact-JID
+`WHITELIST_GROUPS` are copied once into the `default` account. Its key must have **all five
+routed permissions**, including `user.read`, before this upgrade. Legacy group names are
+refused rather than guessed. If legacy ZIP backfill is enabled, prepare an explicit
+routing file first and confirm its group destination and album; setup refuses to silently
+turn a ZIP-only group into a live-photo route. A new installation can clear both legacy variables and
+start with an empty user list. Existing routing files are retained. To rotate an imported
+key whose owner has not yet been recorded, the old key must still verify with `user.read`;
+rotate before revoking it. A replacement from another owner is refused.
+
+Changes are saved but **do not affect the running daemon until Apply and restart**.
+The button gracefully exits the daemon. Docker's `restart: always` brings it back; a bare
+`npm start` requires you to start it again or use a process supervisor. The page reconnects
+and confirms the new process has loaded its revision. Empty configurations and removing
+all users are supported. Keep exactly one daemon/admin writer per data directory.
+Concurrent browser saves use revision checks instead of overwriting newer settings. If
+a process dies during a settings write and leaves `routing.json.lock`, stop the sole daemon,
+verify no writer is active, remove that lock file only, then restart. Never remove the
+routing/key files or restore old WhatsApp login backups as part of this recovery.
+
+The usual [stopped upgrade and rollback procedure](#upgrade-an-existing-single-account-instance)
+still applies. No new pairing or Immich account creation happens when the UI is enabled.
 
 ## Multiple Immich accounts, one WhatsApp connection
 
@@ -454,7 +544,7 @@ Files elsewhere from an earlier version keep their permissions.
 | `npm run import -- <folder>` | Import an exported-chat folder |
 | `npm run status` | Synced counts, outbox depth/age/errors, daemon health, last media per group, and which alerts have fired |
 | `npm run healthcheck` | Run the Docker healthcheck by hand; exits non-zero when the heartbeat is stale |
-| `npm test` / `npm run typecheck` | Tests (all I/O mocked) / type check |
+| `npm test` / `npm run typecheck` | Isolated tests (synthetic media and loopback HTTP) / type check |
 
 ## Caveats
 

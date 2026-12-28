@@ -4,9 +4,14 @@ import { z } from 'zod';
 import { ensureDotenv } from './config.ts';
 
 const targetId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/);
-const schema = z.object({
+export const routingSchema = z.object({
   version: z.literal(1),
-  targets: z.record(targetId, z.object({ apiKeyFile: z.string().min(1) }).strict()),
+  targets: z.record(targetId, z.object({
+    apiKeyFile: z.string().min(1),
+    name: z.string().min(1).max(100).optional(),
+    disabled: z.boolean().optional(),
+    ownerId: z.string().min(1).max(200).optional(),
+  }).strict()),
   routes: z.record(z.string().regex(/^\d+(-\d+)?@g\.us$/), z.object({
     target: targetId,
     /** Omitted: current group name; empty: no album. */
@@ -15,6 +20,15 @@ const schema = z.object({
     backfill: z.boolean().optional(),
   }).strict()),
 }).strict();
+export type RoutingDocument = z.infer<typeof routingSchema>;
+
+export function parseRoutingDocument(text: string): RoutingDocument {
+  const raw = routingSchema.parse(uniqueJson(text));
+  if (Object.values(raw.routes).some((route) => !Object.hasOwn(raw.targets, route.target))) {
+    throw new Error('Unknown routing target');
+  }
+  return raw;
+}
 
 export interface AccountRoute { target: string; album?: string; backfill?: boolean }
 export interface RoutingConfig {
@@ -25,7 +39,7 @@ export interface RoutingConfig {
 }
 
 /** Bound reads on the opened descriptor, including files replaced during startup. */
-function readBounded(path: string, maximum: number, secret = false): string {
+export function readBounded(path: string, maximum: number, secret = false): string {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     const info = fstatSync(fd);
@@ -67,15 +81,13 @@ export function loadRoutingConfig(): RoutingConfig | undefined {
   const path = process.env.IMMICH_ROUTING_FILE?.trim();
   if (!path) return undefined;
   try {
-    const raw = schema.parse(uniqueJson(readBounded(path, 1_048_576)));
+    const raw = parseRoutingDocument(readBounded(path, 1_048_576));
     const targets = Object.entries(raw.targets);
-    const routes = Object.entries(raw.routes);
-    if (!targets.length || !routes.length || routes.some(([, r]) => !Object.hasOwn(raw.targets, r.target))) {
-      throw new Error('missing target');
-    }
+    const routes = Object.entries(raw.routes).filter(([, route]) => !raw.targets[route.target]!.disabled);
     // Validate structure and every reference before reading any credential.
     const unavailableTargets = new Map<string, string>();
     const credentials = new Map(targets.map(([id, t]) => {
+      if (t.disabled) return [id, undefined] as const;
       try {
         const key = readBounded(resolve(dirname(path), t.apiKeyFile), 4096, true).trim();
         if (!key || /[\r\n\0]/.test(key)) throw new Error('invalid key');

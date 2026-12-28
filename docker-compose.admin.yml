@@ -1,0 +1,13 @@
+# Optional admin UI, reachable only from the Docker host by default.
+# docker compose -f docker-compose.yml -f docker-compose.admin.yml up -d --build
+services:
+  wa-immich-sync:
+    environment:
+      ADMIN_HOST: 0.0.0.0
+      ADMIN_PORT: 8787
+      ADMIN_PASSWORD_FILE: /run/secrets/admin-password
+      IMMICH_ROUTING_FILE: /app/data/admin/routing.json
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - ./secrets/admin-password:/run/secrets/admin-password:ro

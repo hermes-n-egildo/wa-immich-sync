@@ -34,6 +34,9 @@ import { AlertStore } from './alert/alertStore.ts';
 import { createAlerter } from './alert/alerter.ts';
 import { startHealthMonitor } from './health/monitor.ts';
 import { describeGap, detectGaps, lastCapturedByGroup } from './sync/gapDetect.ts';
+import { adminSettings, startAdminServer } from './admin/server.ts';
+import { AdminError, AdminStore } from './admin/store.ts';
+import { existsSync } from 'node:fs';
 
 /** WhatsApp message timestamp (seconds), tolerant of number | Long | undefined. */
 function tsSecOf(m: WAMessage): number {
@@ -45,6 +48,20 @@ async function main(): Promise<void> {
   // Before any file is created: they hold login data, group IDs and photos.
   process.umask(0o077);
 
+  const admin = adminSettings();
+  const adminStore = admin ? new AdminStore(admin.path, loadImmichEnv(false).immichUrl) : undefined;
+  if (adminStore && admin) {
+    let legacy;
+    if (!existsSync(admin.path) && process.env.IMMICH_API_KEY?.trim()) {
+      const old = loadConfig();
+      legacy = { apiKey: loadImmichEnv().immichApiKey, groups: old.whitelist,
+        album: old.albumMode === 'none' ? '' : old.albumMode === 'single' ? old.singleAlbumName : undefined,
+        backfillGroup: old.backfillGroupJid };
+    }
+    adminStore.initialize(legacy);
+  }
+
+  const adminActiveRevision = adminStore?.read().revision;
   const routing = loadRoutingConfig();
   for (const [targetId, reason] of routing?.unavailableTargets ?? []) {
     logger.warn({ targetId, reason }, 'Target unavailable; capture continues and uploads remain queued');
@@ -119,6 +136,7 @@ async function main(): Promise<void> {
   // The socket is replaced on every reconnect, so the alerter reads it through
   // a getter rather than capturing one instance.
   let currentSock: WASocket | null = null;
+  let adminGroups: { jid: string; name: string }[] = [];
   // Last WhatsApp activity, in-memory. The monitor copies it into the
   // heartbeat file once per tick; stamping the file per message would mean an
   // fsync-adjacent write on every photo for no extra signal.
@@ -471,6 +489,7 @@ async function main(): Promise<void> {
         onResolved: (resolved, groups) => {
           // A newer connection took over in the meantime, and looks them up itself.
           if (currentSock !== sock || terminalConnection.signal.aborted) return;
+          adminGroups = groups.map((g) => ({ jid: g.id, name: g.subject }));
           ingest.setGroups(resolved);
           whitelistJids.clear();
           for (const g of resolved) whitelistJids.add(g.jid);
@@ -527,6 +546,7 @@ async function main(): Promise<void> {
   // out its grace period and SIGKILLs (exit 137, not 0). The first signal
   // still shuts down gracefully; only the second forces an immediate exit.
   let shutdownSignals = 0;
+  let adminServer: Awaited<ReturnType<typeof startAdminServer>> | undefined;
   const shutdown = async (): Promise<void> => {
     shutdownSignals += 1;
     if (shutdownSignals > 1) {
@@ -535,6 +555,8 @@ async function main(): Promise<void> {
       return;
     }
     logger.info('shutting down');
+    adminServer?.close();
+    adminServer?.closeIdleConnections();
     healthMonitor.stop();
     reactor?.stop();
 
@@ -575,6 +597,28 @@ async function main(): Promise<void> {
   };
   process.on('SIGINT', () => void shutdown());
   process.on('SIGTERM', () => void shutdown());
+  if (admin && adminStore) {
+    adminServer = await startAdminServer({ settings: admin, store: adminStore,
+      activeRevision: adminActiveRevision,
+      groups: () => ({ connected: !!currentSock?.ws.isOpen, groups: adminGroups }),
+      refreshGroups: async () => {
+        const sock = currentSock;
+        if (!sock?.ws.isOpen) throw new AdminError(503, 'WhatsApp is disconnected. Try again after it reconnects.');
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const groups = await Promise.race([
+            sock.groupFetchAllParticipating(),
+            new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), 10_000); }),
+          ]);
+          if (currentSock !== sock || !sock.ws.isOpen) throw new Error('connection changed');
+          adminGroups = Object.values(groups).map((g) => ({ jid: g.id, name: g.subject }));
+        } catch { throw new AdminError(503, 'Could not refresh WhatsApp groups. Try again when the connection is ready.'); }
+        finally { clearTimeout(timer); }
+      },
+      restart: () => void shutdown(),
+    });
+    logger.info({ host: admin.host, port: admin.port }, 'admin UI listening');
+  }
 }
 
 main().catch((err) => {
