@@ -99,6 +99,7 @@ it('keeps failed-account media and retries it without preventing another account
   expect(state.outbox.has('111@g.us:ALICE', 'alice')).toBe(true); expect(existsSync(alicePath!)).toBe(true);
   expect(state.dedup.has('222@g.us:BOB', 'bob')).toBe(true);
   expect(state.outbox.snapshot().lastError).not.toContain('alice-key');
+  expect(state.outbox.snapshot().lastError).toBe('Immich upload failed (HTTP 401); queued for retry');
   failAlice = false; clock = 20_000; expect((await worker.tick()).uploaded).toBe(1); expect(state.outbox.depth()).toBe(0);
 });
 it('allows a healthy account to finish while another request is still pending', async () => {

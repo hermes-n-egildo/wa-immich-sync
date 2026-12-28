@@ -8,6 +8,10 @@ import type { WAMessage } from '@whiskeysockets/baileys';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { openDb } from '../src/sync/db.ts';
+import { DedupStore } from '../src/sync/dedupStore.ts';
+import { OutboxStore } from '../src/sync/outboxStore.ts';
+import { ensureOutboxDirWritable } from '../src/sync/staging.ts';
 
 /**
  * Drives the real daemon entry point with a fake WhatsApp client. Anyone can
@@ -361,5 +365,44 @@ it.each(['owned-after-rollback', 'redirect-after-rollback', 'never-routed-legacy
     await Promise.all([origin, sink].map((server) => new Promise<void>((resolve, reject) => {
       server.close((err) => err ? reject(err) : resolve()); server.closeAllConnections();
     })));
+  }
+});
+
+it('distinguishes a missing staging mount from HTTP401 in the real daemon and status without upstream body leaks', async () => {
+  const origin = createServer(async (req, res) => {
+    const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    res.setHeader('content-type', 'application/json');
+    if (Buffer.concat(chunks).toString().includes('auth-bytes')) { res.statusCode = 401; res.end(JSON.stringify({ message: 'private upstream echo test-key' })); }
+    else res.end(JSON.stringify({ id: 'asset', status: 'created' }));
+  });
+  origin.listen(0, '127.0.0.1'); await once(origin, 'listening');
+  vi.stubEnv('IMMICH_URL', `http://127.0.0.1:${(origin.address() as { port: number }).port}`);
+  const staging = join(dir, 'outbox'); await ensureOutboxDirWritable(staging, []);
+  const seedDb = openDb(dbPath); new DedupStore(seedDb); const outbox = new OutboxStore(seedDb);
+  try {
+    for (const [i, id] of ['AUTH', 'MISSING', 'HEALTHY'].entries()) {
+      const filePath = id === 'MISSING' ? join(staging, 'absent-mount', 'p.jpg') : join(staging, id);
+      if (id !== 'MISSING') writeFileSync(filePath, id === 'AUTH' ? 'auth-bytes' : 'healthy-bytes');
+      outbox.enqueue({ messageId: `111@g.us:${id}`, groupJid: '111@g.us', albumName: '', filePath,
+        fileName: 'p.jpg', mimeType: 'image/jpeg', capturedAt: 1, createdAt: i + 1 });
+    }
+  } finally { seedDb.close(); }
+  try {
+    await import('../src/index.ts'); await vi.waitFor(() => expect(mocks.startWaClient).toHaveBeenCalledOnce());
+    const db = new Database(dbPath, { readonly: true });
+    try {
+      await vi.waitFor(() => expect(db.prepare('SELECT COUNT(*) AS n FROM synced').get()).toEqual({ n: 1 }));
+      const rows = db.prepare('SELECT message_id, last_error FROM outbox ORDER BY message_id').all();
+      expect(rows).toEqual([
+        { message_id: '111@g.us:AUTH', last_error: 'Immich upload failed (HTTP 401); queued for retry' },
+        { message_id: '111@g.us:MISSING', last_error: 'staged directory missing' },
+      ]);
+      const output = execFileSync(process.execPath, [resolve('node_modules/tsx/dist/cli.mjs'), 'scripts/status.ts'], { env: process.env, encoding: 'utf8', timeout: 10_000 });
+      expect(output).toMatch(/staged directory missing|Immich upload failed \(HTTP 401\)/);
+      expect(output).not.toContain('test-key'); expect(output).not.toContain('private upstream echo');
+    } finally { db.close(); }
+  } finally {
+    await stopDaemons();
+    await new Promise<void>((resolve, reject) => { origin.close((err) => err ? reject(err) : resolve()); origin.closeAllConnections(); });
   }
 });

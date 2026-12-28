@@ -1,5 +1,10 @@
 import type { UploadResult } from '../types.ts';
 
+/** Status is safe to report without storing an upstream response body. */
+export class ImmichHttpError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
+
 export interface ImmichClientOptions {
   baseUrl: string;
   apiKey: string;
@@ -62,7 +67,7 @@ export class ImmichClient {
   async ping(): Promise<void> {
     const res = await this.fetch(`${this.baseUrl}/api/server/ping`, { headers: this.headers() });
     if (!res.ok) {
-      throw new Error(`Immich ping failed (${res.status}): ${await safeText(res)}`);
+      throw new ImmichHttpError(res.status, `Immich ping failed (${res.status}): ${await safeText(res)}`);
     }
   }
 
@@ -91,7 +96,7 @@ export class ImmichClient {
       body: form,
     });
     if (!res.ok) {
-      throw new Error(`Immich upload failed (${res.status}): ${await safeText(res)}`);
+      throw new ImmichHttpError(res.status, `Immich upload failed (${res.status}): ${await safeText(res)}`);
     }
     const data = (await res.json()) as { id?: string; status?: string };
     // Validate before the caller acts on it. Drain deletes the staged file once
@@ -111,13 +116,13 @@ export class ImmichClient {
     // filters differ. Do not trust a visible shared album's name as ownership.
     if (this.ownedAlbumsOnly && !this.ownerId) {
       const res = await this.fetch(`${this.baseUrl}/api/users/me`, { headers: this.headers() });
-      if (!res.ok) throw new Error('Immich album ownership check failed; user.read permission is required');
+      if (!res.ok) throw new ImmichHttpError(res.status, 'Immich album ownership check failed; user.read permission is required');
       const user = await res.json() as { id?: string };
       if (typeof user?.id !== 'string' || !user.id) throw new Error('Immich returned no account id');
       this.ownerId = user.id;
     }
     const listRes = await this.fetch(`${this.baseUrl}/api/albums`, { headers: this.headers() });
-    if (!listRes.ok && this.ownedAlbumsOnly) throw new Error('Immich owned-album lookup failed');
+    if (!listRes.ok && this.ownedAlbumsOnly) throw new ImmichHttpError(listRes.status, 'Immich owned-album lookup failed');
     if (listRes.ok) {
       const albums = (await listRes.json()) as AlbumSummary[];
       const found = albums.find((a) => a.albumName === name && (!this.ownedAlbumsOnly || (
@@ -137,7 +142,7 @@ export class ImmichClient {
       body: JSON.stringify({ albumName: name }),
     });
     if (!createRes.ok) {
-      throw new Error(`Immich create-album failed (${createRes.status}): ${await safeText(createRes)}`);
+      throw new ImmichHttpError(createRes.status, `Immich create-album failed (${createRes.status}): ${await safeText(createRes)}`);
     }
     const album = (await createRes.json()) as { id: string };
     if (typeof album?.id !== 'string' || !album.id) throw new Error('Immich create-album returned no album id');
@@ -154,7 +159,7 @@ export class ImmichClient {
     });
     if (!res.ok) {
       this.forgetAlbum(albumId);
-      throw new Error(`Immich add-to-album failed (${res.status}): ${await safeText(res)}`);
+      throw new ImmichHttpError(res.status, `Immich add-to-album failed (${res.status}): ${await safeText(res)}`);
     }
     // Immich also answers 200 when it refuses the asset; the reason is per asset.
     const results = (await res.json()) as { id?: string; success?: boolean; error?: string }[];

@@ -2,6 +2,7 @@ import { openAsBlob } from 'node:fs';
 import { rm, stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import type { ImmichClient, UploadMeta } from '../immich/client.ts';
+import { ImmichHttpError } from '../immich/client.ts';
 import type { OutboxRow, OutboxStore } from './outboxStore.ts';
 import { backoffDelayMs } from '../util/backoff.ts';
 
@@ -68,6 +69,16 @@ async function dirExists(path: string): Promise<boolean> {
 /** Safe on any thrown value, unlike `(err as Error).message` which crashes on non-Error throws. */
 function errMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+type ImmichPhase = 'target credential' | 'upload' | 'album lookup' | 'album filing';
+
+function safeImmichFailure(err: unknown, phase: ImmichPhase): string {
+  if (phase === 'target credential') return 'Target credential unavailable; queued for retry';
+  if (err instanceof ImmichHttpError) return `Immich ${phase} failed (HTTP ${err.status}); queued for retry`;
+  if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) return `Immich ${phase} timed out; queued for retry`;
+  if (err instanceof TypeError) return `Immich ${phase} connection failed; queued for retry`;
+  return `Immich ${phase} failed; queued for retry`;
 }
 
 type StageStatus =
@@ -147,8 +158,8 @@ export function startDrain(deps: DrainDeps) {
   // so new work for idle accounts is not held behind another account's HTTP wait.
   const activeTargets = new Map<string, Promise<void>>();
 
-  function deferRow(row: OutboxRow, err: unknown, tally: DrainTally): void {
-    const message = deps.getImmich ? 'Target upload unavailable; queued for retry' : errMessage(err);
+  function deferRow(row: OutboxRow, err: unknown, tally: DrainTally, phase?: ImmichPhase): void {
+    const message = deps.getImmich && phase ? safeImmichFailure(err, phase) : errMessage(err);
     const delay = backoffDelayMs(row.attempts, {
       baseMs: deps.baseBackoffMs,
       maxMs: deps.maxBackoffMs,
@@ -203,6 +214,7 @@ export function startDrain(deps: DrainDeps) {
         }
 
         let blob: Blob;
+        let phase: ImmichPhase | undefined = 'target credential';
         try {
           blob = await openAsBlob(row.filePath, { type: row.mimeType });
         } catch (err) {
@@ -220,15 +232,19 @@ export function startDrain(deps: DrainDeps) {
             mimeType: row.mimeType,
             timestamp: new Date(row.capturedAt),
           };
+          phase = 'upload';
           const uploaded = await immich.uploadBlob(blob, meta);
 
           if (row.albumName) {
+            phase = 'album lookup';
             const albumId = await immich.ensureAlbum(row.albumName);
+            phase = 'album filing';
             await immich.addToAlbum(albumId, uploaded.assetId);
           }
 
           // Record and dequeue atomically, then drop the staged bytes. A crash
           // before the unlink leaves an orphan, which the startup sweep clears.
+          phase = undefined; // local SQLite/notification failures are not upstream errors
           deps.outbox.markSyncedAndRemove(row, uploaded.assetId, uploaded.status);
           if (row.targetId) deps.onSynced?.(row.messageId, row.targetId);
           else deps.onSynced?.(row.messageId);
@@ -254,7 +270,7 @@ export function startDrain(deps: DrainDeps) {
             'synced',
           );
         } catch (err) {
-          deferRow(row, err, tally);
+          deferRow(row, err, tally, phase);
         }
       }
     };
