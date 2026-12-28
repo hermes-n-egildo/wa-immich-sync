@@ -24,3 +24,7 @@ docs/
 .github/
 Dockerfile
 docker-compose.yml
+
+# Per-account credentials/config must be mounted, never baked into the image.
+routing.json
+secrets/

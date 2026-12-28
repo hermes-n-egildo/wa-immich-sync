@@ -17,6 +17,9 @@ type IngestLogger = {
 };
 
 export interface BackfillIngestDeps extends DownloadDeps {
+  targetId?: string;
+  captures?: Pick<OutboxStore, 'claimCapture' | 'acceptsZip'>;
+  enforceZipCutover?: boolean;
   outbox: Pick<OutboxStore, 'has' | 'enqueue'>;
   dedup: Pick<DedupStore, 'has'>;
   outboxDir: string;
@@ -79,17 +82,42 @@ export async function handleBackfillMessage(
   const fileName: string = found.doc.fileName ?? 'archive.zip';
   deps.logger.info({ fileName }, 'backfill: zip received, downloading');
 
+  const targetId = deps.targetId ?? 'default';
+  const messageId = m.key.id ? `${jid}:${m.key.id}` : undefined;
+  if (deps.captures && !messageId) {
+    deps.logger.warn('backfill: ZIP without a stable message id ignored');
+    return true;
+  }
   let summary: string;
   try {
+    if (deps.enforceZipCutover && messageId && deps.captures && !deps.captures.acceptsZip(messageId, Number(m.messageTimestamp ?? 0))) {
+      throw new Error('Unrecognized ZIP predates the upgrade cutover or has no timestamp; send a fresh ZIP message to confirm its destination');
+    }
+    // Captions and routed defaults are already known. Persist them with the
+    // owner before download can fail; only legacy dynamic lookup waits.
+    const knownAlbum = caption || (deps.resolveDefaultAlbum ? undefined : deps.defaultAlbum);
+    const admitted = messageId ? deps.captures?.claimCapture(messageId, targetId, knownAlbum) : undefined;
+    if (admitted && admitted.targetId !== targetId) {
+      deps.logger.info('backfill: replay belongs to another destination; ignored');
+      return true;
+    }
+    // Resolve in parallel with download, persisting the first known album even
+    // if that download fails. A later replay must not select a newer default.
+    const albumReady = (async () => {
+      const resolved = admitted?.albumName ?? (caption || (deps.resolveDefaultAlbum ? await deps.resolveDefaultAlbum() : deps.defaultAlbum));
+      return (messageId ? deps.captures?.claimCapture(messageId, targetId, resolved).albumName : undefined) ?? resolved;
+    })();
+    void albumReady.catch(() => {}); // download can fail before album lookup settles
     const normalized = { key: m.key, message: { documentMessage: found.doc } } as WAMessage;
     const buffer = await mediaDownload(sock, normalized, deps)();
-    const albumName = caption || (deps.resolveDefaultAlbum ? await deps.resolveDefaultAlbum() : deps.defaultAlbum);
+    const albumName = await albumReady;
     const importArchive = async () => {
       const tmp = mkdtempSync(join(tmpdir(), 'wa-backfill-'));
       try {
         deps.logger.info({ bytes: buffer.length }, 'backfill: unzipping');
         new AdmZip(buffer).extractAllTo(tmp, /* overwrite */ true);
         return await importFolder(tmp, {
+          targetId: deps.targetId,
           outbox: deps.outbox,
           dedup: deps.dedup,
           outboxDir: deps.outboxDir,

@@ -72,6 +72,20 @@ function setup(albumName = 'Daycare') {
   return { drain, outbox, dedup, immich, filePath, logger };
 }
 
+it('starts the retry cooldown when a long request fails, rather than when its scan started', async () => {
+  const { outbox, dedup, immich, filePath, logger } = setup('');
+  let clock = 1_000;
+  immich.uploadBlob.mockImplementation(async () => { clock += 900_000; throw new Error('upload timeout'); });
+  const drain = startDrain({ immich, outbox, logger, autoStart: false, now: () => clock, batchSize: 10,
+    baseBackoffMs: 30_000, maxBackoffMs: 60_000 });
+  try {
+    expect(await drain.tick()).toMatchObject({ deferred: 1 });
+    expect(outbox.due(clock, 10)).toHaveLength(0);
+    expect(outbox.due(clock + 36_001, 10)[0]!.nextTryAt).toBeGreaterThanOrEqual(clock + 24_000);
+    await drain.tick(); expect(immich.uploadBlob).toHaveBeenCalledOnce();
+  } finally { await drain.stop(); dedup.close(); rmSync(dirname(filePath), { recursive: true, force: true }); }
+});
+
 /** Bumps `attempts` without touching `next_try_at`, so the row stays due. */
 function bumpAttempts(outbox: OutboxStore, messageId: string, times: number): void {
   for (let i = 0; i < times; i += 1) outbox.defer(messageId, 'seed', 0);
@@ -80,7 +94,7 @@ function bumpAttempts(outbox: OutboxStore, messageId: string, times: number): vo
 /** Fully mocked deps for tests about the timer loop's own behaviour, not row processing. */
 function mockDeps(overrides: Partial<DrainDeps> = {}) {
   const outbox = {
-    due: vi.fn((): OutboxRow[] => []),
+    due: vi.fn((_at?: number, _limit?: number, _excluded?: readonly string[]): OutboxRow[] => []),
     markSyncedAndRemove: vi.fn(),
     defer: vi.fn(),
     remove: vi.fn(),
@@ -534,7 +548,7 @@ describe('drain', () => {
       expect(outbox.due).toHaveBeenCalledTimes(1);
     });
 
-    it('does not start a second tick while one is still running, even past intervalMs', async () => {
+    it('continues scanning without uploading an active target twice', async () => {
       vi.useFakeTimers();
       const { deps, outbox, immich } = mockDeps({ intervalMs: 10_000 });
       let resolveUpload: (() => void) | null = null;
@@ -570,17 +584,19 @@ describe('drain', () => {
       expect(outbox.due).toHaveBeenCalledTimes(1);
       expect(resolveUpload).not.toBeNull();
 
-      // Far past the interval, but the first tick is still awaiting the upload.
+      // Idle targets are scanned while the default target still owns its row.
       await vi.advanceTimersByTimeAsync(100_000);
-      expect(outbox.due).toHaveBeenCalledTimes(1);
+      expect(outbox.due).toHaveBeenCalledTimes(11);
+      expect(outbox.due.mock.calls.at(-1)).toEqual([expect.any(Number), deps.batchSize, ['default']]);
+      expect(immich.uploadBlob).toHaveBeenCalledTimes(1);
 
       resolveUpload!();
       await vi.advanceTimersByTimeAsync(0); // let the in-flight tick settle and reschedule
 
       await vi.advanceTimersByTimeAsync(9_999);
-      expect(outbox.due).toHaveBeenCalledTimes(1);
+      expect(outbox.due).toHaveBeenCalledTimes(11);
       await vi.advanceTimersByTimeAsync(1);
-      expect(outbox.due).toHaveBeenCalledTimes(2);
+      expect(outbox.due).toHaveBeenCalledTimes(12);
     });
 
     it('stop() prevents further ticks', async () => {
@@ -647,7 +663,7 @@ describe('drain', () => {
       await expect(drain.tick()).rejects.toThrow('disk full');
     });
 
-    it('tick() called while a tick is in flight returns the same run instead of starting a second (M3)', async () => {
+    it('overlapping scans keep one worker per target and stop waits for its upload', async () => {
       const { deps, outbox, immich } = mockDeps({ autoStart: false });
       let resolveUpload: (() => void) | null = null;
       outbox.due.mockReturnValueOnce([makeRow()]).mockReturnValue([]);
@@ -662,17 +678,20 @@ describe('drain', () => {
       const first = drain.tick();
       const second = drain.tick();
 
-      expect(second).toBe(first);
-      expect(outbox.due).toHaveBeenCalledTimes(1);
+      expect(await second).toEqual({ uploaded: 0, deferred: 0, dropped: 0 });
+      expect(outbox.due).toHaveBeenCalledTimes(2);
+      expect(outbox.due.mock.calls.at(-1)).toEqual([expect.any(Number), deps.batchSize, ['default']]);
 
       // The row's stat()/openAsBlob() go through the real filesystem here
       // (autoStart is off and no fake timers are involved), so give them a
       // real turn of the event loop before resolving the upload.
       await waitFor(() => resolveUpload !== null);
+      let stopped = false; const stopping = drain.stop().then(() => { stopped = true; });
+      await Promise.resolve(); expect(stopped).toBe(false);
       resolveUpload!();
-      const [firstTally, secondTally] = await Promise.all([first, second]);
-      expect(firstTally).toBe(secondTally);
-      expect(outbox.due).toHaveBeenCalledTimes(1);
+      expect((await first).uploaded).toBe(1); await stopping;
+      expect(stopped).toBe(true); expect(immich.uploadBlob).toHaveBeenCalledTimes(1);
+      expect(outbox.due).toHaveBeenCalledTimes(2);
     });
   });
 });

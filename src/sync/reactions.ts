@@ -100,6 +100,7 @@ export class ReactionStore {
   ) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS reaction_queue (
+        target_id   TEXT NOT NULL DEFAULT 'default',
         message_id  TEXT PRIMARY KEY,
         group_jid   TEXT NOT NULL,
         key_json    TEXT NOT NULL,
@@ -109,14 +110,16 @@ export class ReactionStore {
       );
       CREATE INDEX IF NOT EXISTS reaction_queue_due ON reaction_queue (group_jid, next_try_at);
     `);
+    const columns = this.db.prepare('PRAGMA table_info(reaction_queue)').all() as { name: string }[];
+    if (!columns.some((c) => c.name === 'target_id')) this.db.exec("ALTER TABLE reaction_queue ADD COLUMN target_id TEXT NOT NULL DEFAULT 'default'");
   }
 
-  add(messageId: string, key: WAMessageKey, now: number): void {
+  add(messageId: string, key: WAMessageKey, now: number, targetId = 'default'): void {
     const { remoteJid, id, fromMe, participant } = key;
     this.db
       .prepare(
-        `INSERT OR REPLACE INTO reaction_queue (message_id, group_jid, key_json, created_at, next_try_at)
-         VALUES (?, ?, ?, ?, ?)`,
+        `INSERT OR REPLACE INTO reaction_queue (message_id, group_jid, key_json, created_at, next_try_at, target_id)
+         VALUES (?, ?, ?, ?, ?, ?)`,
       )
       .run(
         messageId,
@@ -124,13 +127,30 @@ export class ReactionStore {
         JSON.stringify({ remoteJid, id, fromMe, participant }),
         now,
         this.emojis.captured ? now : null,
+        targetId,
       );
   }
 
+  /** Retries follow the same original owner as the normal reaction worker. */
+  captureTarget(messageId: string): string | undefined {
+    return (this.db.prepare(`SELECT target_id FROM wa_capture_destinations WHERE message_id = ?
+      UNION ALL SELECT target_id FROM reaction_queue WHERE message_id = ? LIMIT 1`).get(messageId, messageId) as { target_id: string } | undefined)?.target_id;
+  }
+
   /** The upload has finished, so `stored` is shown in place of `captured`. */
-  showsStored(messageId: string): boolean {
+  showsStored(messageId: string, targetId?: string): boolean {
     if (!this.emojis.stored) return false;
-    return this.db.prepare('SELECT 1 FROM synced WHERE message_id = ?').get(messageId) !== undefined;
+    return this.isStored(messageId, targetId);
+  }
+
+  /** Uploaded state is independent of which reaction emojis are configured. */
+  isStored(messageId: string, targetId?: string): boolean {
+    return this.db.prepare(`SELECT 1 FROM synced WHERE message_id = ? AND source = 'whatsapp'
+      AND target_id = COALESCE(?, (SELECT target_id FROM reaction_queue WHERE message_id = ?), 'default')`).get(messageId, targetId ?? null, messageId) !== undefined;
+  }
+
+  hasPending(messageId: string, targetId: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM outbox WHERE message_id = ? AND target_id = ? AND source = 'whatsapp'").get(messageId, targetId);
   }
 
   /**
@@ -143,8 +163,8 @@ export class ReactionStore {
       `SELECT r.rowid, r.message_id AS messageId, r.key_json AS keyJson, r.attempts, r.next_try_at AS dueAt,
               r.created_at AS capturedAt, s.created_at AS storedAt, o.message_id AS queued
          FROM reaction_queue r
-         LEFT JOIN synced s ON s.message_id = r.message_id
-         LEFT JOIN outbox o ON o.message_id = r.message_id
+         LEFT JOIN synced s ON s.message_id = r.message_id AND s.target_id = r.target_id AND s.source = 'whatsapp'
+         LEFT JOIN outbox o ON o.message_id = r.message_id AND o.target_id = r.target_id AND o.source = 'whatsapp'
         WHERE r.group_jid = ? AND r.next_try_at <= ?
         ORDER BY r.next_try_at, r.rowid LIMIT 1`,
     );
@@ -187,17 +207,17 @@ export class ReactionStore {
       .prepare(
         `UPDATE reaction_queue
             SET attempts = 0,
-                next_try_at = CASE WHEN message_id IN (SELECT message_id FROM outbox) THEN NULL ELSE ? END
+                next_try_at = CASE WHEN EXISTS (SELECT 1 FROM outbox o WHERE o.message_id = reaction_queue.message_id AND o.target_id = reaction_queue.target_id AND o.source = 'whatsapp') THEN NULL ELSE ? END
           WHERE message_id = ?`,
       )
       .run(now, messageId);
   }
 
-  markStored(messageId: string, now: number): void {
+  markStored(messageId: string, now: number, targetId = 'default'): void {
     if (!this.emojis.stored) return; // captured may still be owed
     this.db
-      .prepare('UPDATE reaction_queue SET attempts = 0, next_try_at = ? WHERE message_id = ?')
-      .run(now, messageId);
+      .prepare('UPDATE reaction_queue SET attempts = 0, next_try_at = ? WHERE message_id = ? AND target_id = ?')
+      .run(now, messageId, targetId);
   }
 
   defer(messageId: string, nextTryAt: number): void {
@@ -240,7 +260,7 @@ export class ReactionStore {
   private tidyRows(now: number, after: number, last: number, retryNow: boolean): void {
     const oldest = now - this.retentionMs;
     const these = 'reaction_queue.rowid > ? AND reaction_queue.rowid <= ?';
-    const queued = 'SELECT 1 FROM outbox o WHERE o.message_id = reaction_queue.message_id';
+    const queued = "SELECT 1 FROM outbox o WHERE o.message_id = reaction_queue.message_id AND o.target_id = reaction_queue.target_id AND o.source = 'whatsapp'";
     if (retryNow) {
       this.db
         .prepare(`UPDATE reaction_queue SET attempts = 0, next_try_at = ? WHERE ${these} AND next_try_at > ?`)
@@ -251,7 +271,7 @@ export class ReactionStore {
         `DELETE FROM reaction_queue
           WHERE ${these} AND NOT EXISTS (${queued})
             AND NOT EXISTS (SELECT 1 FROM synced s
-                             WHERE s.message_id = reaction_queue.message_id
+                             WHERE s.message_id = reaction_queue.message_id AND s.target_id = reaction_queue.target_id AND s.source = 'whatsapp'
                                AND ${this.emojis.stored ? 's' : 'reaction_queue'}.created_at >= ?)`,
       )
       .run(after, last, oldest);
@@ -276,6 +296,7 @@ export class ReactionStore {
 
 export interface ReactorDeps {
   store: ReactionStore;
+  targetForGroup?: (jid: string) => string | undefined;
   logger: ReactionLogger;
   /** How often to look for reactions whose retry time has come. */
   intervalMs?: number;
@@ -414,13 +435,13 @@ export function createReactor(deps: ReactorDeps) {
 
   return {
     /** Remember a captured message. May throw; call it only once the media is safely queued. */
-    track(messageId: string, key: WAMessageKey): void {
-      store.add(messageId, key, now());
+    track(messageId: string, key: WAMessageKey, targetId = 'default'): void {
+      store.add(messageId, key, now(), targetId);
       kick();
     },
     /** The message is now in Immich. */
-    stored(messageId: string): void {
-      attempt(() => store.markStored(messageId, now()), 'could not record the finished upload for its reaction');
+    stored(messageId: string, targetId = 'default'): void {
+      attempt(() => store.markStored(messageId, now(), targetId), 'could not record the finished upload for its reaction');
       kick();
     },
     /**
@@ -487,7 +508,12 @@ export function createReactor(deps: ReactorDeps) {
       let text: string | undefined = '';
       if (link.groupJids.has(remoteJid)) {
         attempt(() => {
-          text = store.showsStored(`${remoteJid}:${id}`) ? emojis.stored : emojis.captured;
+          const messageId = `${remoteJid}:${id}`;
+          const currentTarget = deps.targetForGroup?.(remoteJid);
+          const targetId = store.captureTarget(messageId) ?? currentTarget;
+          const stored = emojis.stored ? store.showsStored(messageId, targetId) : store.isStored(messageId, targetId);
+          text = deps.targetForGroup && !currentTarget ? '' : stored ? emojis.stored ?? emojis.captured
+            : !deps.targetForGroup || (targetId && store.hasPending(messageId, targetId)) ? emojis.captured : '';
         }, 'could not check whether a reaction is out of date');
       }
       return text === emojis.captured ? message : { ...message, reactionMessage: { ...reactionMessage, text } };
@@ -524,6 +550,7 @@ export function startReactions(
   dbPath: string,
   emojis: ReactionEmojis,
   logger: ReactionLogger,
+  targetForGroup?: (jid: string) => string | undefined,
 ): (ReturnType<typeof createReactor> & { close: () => void }) | undefined {
   if (!emojis.captured && !emojis.stored) return undefined;
   let db: Database.Database | undefined;
@@ -532,7 +559,7 @@ export function startReactions(
     db.pragma('synchronous = NORMAL');
     db.pragma(`wal_autocheckpoint = ${CHECKPOINT_PAGES}`);
     const opened = db;
-    return { ...createReactor({ store: new ReactionStore(db, emojis), logger }), close: () => void opened.close() };
+    return { ...createReactor({ store: new ReactionStore(db, emojis), logger, targetForGroup }), close: () => void opened.close() };
   } catch (err) {
     db?.close();
     logger.warn({ err: err instanceof Error ? err.message : String(err) }, 'reactions are off: could not start them');

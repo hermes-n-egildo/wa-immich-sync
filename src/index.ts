@@ -13,6 +13,8 @@ import {
 } from './config.ts';
 import { logger } from './logger.ts';
 import { ImmichClient } from './immich/client.ts';
+import { loadRoutingConfig } from './routing.ts';
+import { TargetRegistry } from './immich/targetRegistry.ts';
 import { openDb } from './sync/db.ts';
 import { DedupStore } from './sync/dedupStore.ts';
 import { OutboxStore } from './sync/outboxStore.ts';
@@ -43,8 +45,13 @@ async function main(): Promise<void> {
   // Before any file is created: they hold login data, group IDs and photos.
   process.umask(0o077);
 
-  const config = loadConfig();
-  const { immichUrl, immichApiKey } = loadImmichEnv();
+  const routing = loadRoutingConfig();
+  for (const [targetId, reason] of routing?.unavailableTargets ?? []) {
+    logger.warn({ targetId, reason }, 'Target unavailable; capture continues and uploads remain queued');
+  }
+  const config = loadConfig(routing ? [...routing.routes.keys()] : undefined);
+  if (routing) config.backfillGroupJid = undefined; // ZIP authorization comes from each exact route.
+  const { immichUrl, immichApiKey } = loadImmichEnv(!routing);
 
   logger.info(
     {
@@ -58,8 +65,6 @@ async function main(): Promise<void> {
   if (process.env.BACKFILL_GROUP_NAME && !config.backfillGroupJid) {
     logger.warn('BACKFILL_GROUP_NAME is no longer used; zip backfill is off until BACKFILL_GROUP_JID is set');
   }
-
-  const immich = new ImmichClient({ baseUrl: immichUrl, apiKey: immichApiKey });
 
   // No Immich readiness gate: ingest stages media to disk regardless of
   // whether Immich is reachable, and drain retries with backoff until it
@@ -81,7 +86,7 @@ async function main(): Promise<void> {
   // overlap. The guard list itself lives in outboxGuards() (src/config.ts) so
   // this daemon and scripts/import-export.ts — the other caller of
   // ensureOutboxDirWritable — cannot drift apart and silently drop the check.
-  await ensureOutboxDirWritable(outboxDir, outboxGuards());
+  await ensureOutboxDirWritable(outboxDir, outboxGuards(routing?.files));
 
   const db = openDb(dedupDb);
   warnIfExposed(logger, outboxDir, dedupDb);
@@ -90,6 +95,21 @@ async function main(): Promise<void> {
   // that DedupStore's constructor creates.
   const dedup = new DedupStore(db);
   const outbox = new OutboxStore(db);
+  if (routing) outbox.enableRoutedPolicy();
+  // The original default owner survives config rollback; so must its owned-
+  // album checks and redirect refusal. Other target IDs stay unavailable.
+  let registry = routing ? new TargetRegistry(immichUrl, routing) : undefined;
+  const legacyImmich = routing ? undefined : new ImmichClient({ baseUrl: immichUrl, apiKey: immichApiKey });
+  const getImmich = (targetId: string): ImmichClient => {
+    // A routed CLI can enable policy while an env-only daemon is running.
+    // Its marker commits before its rows, so read it before each attempt.
+    if (!registry && outbox.routedPolicyRequired) registry = new TargetRegistry(immichUrl, {
+      files: [], routes: new Map(), targets: new Map([['default', immichApiKey]]),
+    });
+    if (registry) return registry.get(targetId);
+    if (targetId === 'default' && legacyImmich) return legacyImmich;
+    throw new Error('Queued target is not configured; upload retained');
+  };
   const alertStore = new AlertStore(db);
 
   // A crash between staging a file and inserting its row leaves an orphan.
@@ -120,10 +140,12 @@ async function main(): Promise<void> {
     dedupDb,
     { captured: config.reactionEmoji, stored: config.storedReactionEmoji },
     logger,
+    routing ? (jid) => routing.routes.get(jid)?.target : undefined,
   );
 
   const ingest = createIngest({
     config,
+    routes: routing?.routes,
     dedup,
     outbox,
     outboxDir,
@@ -146,7 +168,7 @@ async function main(): Promise<void> {
   });
   const drainSettings = getDrainSettings();
   const drain = startDrain({
-    immich,
+    getImmich,
     outbox,
     logger,
     ...drainSettings,
@@ -259,7 +281,9 @@ async function main(): Promise<void> {
     sendMessage: async (...args) => (await waitForSocket()).sendMessage(...args),
   });
   const requests = mediaRequests((jid) => whitelistJids.has(jid));
-  const zipRequests = mediaRequests((jid) => jid === config.backfillGroupJid);
+  const zipRequests = mediaRequests((jid) => routing
+    ? routing.routes.get(jid)?.backfill === true
+    : jid === config.backfillGroupJid);
   const backgroundTasks = new Set<Promise<void>>();
   function background(task: Promise<unknown>, label: string): Promise<void> {
     const handled = task.then(() => {}).catch((err) => {
@@ -392,15 +416,21 @@ async function main(): Promise<void> {
       // Zip archives dropped in the dedicated backfill group are imported, not
       // treated as normal media. Exact jid only: a group's subject is chosen by
       // whoever created it, so it must never authorize a download.
-      if (config.backfillGroupJid && jid === config.backfillGroupJid && isBackfillArchive(m)) {
-        const admittedAlbum = backfillAlbumKnown ? Promise.resolve(backfillDefaultAlbum) : firstBackfillAlbum;
+      const zipRoute = routing?.routes.get(jid);
+      const acceptsZip = routing ? zipRoute?.backfill === true : config.backfillGroupJid && jid === config.backfillGroupJid;
+      if (acceptsZip && isBackfillArchive(m)) {
+        const admittedAlbum = routing ? Promise.resolve(zipRoute?.album ?? config.singleAlbumName ?? 'WhatsApp Backfill')
+          : backfillAlbumKnown ? Promise.resolve(backfillDefaultAlbum) : firstBackfillAlbum;
         background(handleBackfillMessage(zipRequests, m, {
+          captures: outbox,
+          enforceZipCutover: !!routing,
           outbox,
           dedup,
           outboxDir,
           logger,
-          defaultAlbum: backfillDefaultAlbum,
-          resolveDefaultAlbum: () => admittedAlbum,
+          targetId: zipRoute?.target,
+          defaultAlbum: routing ? zipRoute?.album ?? config.singleAlbumName ?? 'WhatsApp Backfill' : backfillDefaultAlbum,
+          resolveDefaultAlbum: routing || backfillAlbumKnown ? undefined : () => admittedAlbum,
           serializeImport: serializeZipImport,
         }), 'backfill task failed');
         return;
@@ -484,8 +514,8 @@ async function main(): Promise<void> {
   });
 
   // How long a graceful shutdown is given before it's forced. drain.stop()
-  // waits out a whole in-flight tick — up to batchSize (10) sequential
-  // uploads with no per-row timeout — so an unbounded wait here has no upper
+  // waits for all active account workers; legacy clients have no per-request
+  // timeout, so an unbounded wait here has no upper
   // bound either. docker-compose.yml sets stop_grace_period well above this
   // so Docker's SIGKILL budget is never the tighter constraint.
   const GRACEFUL_SHUTDOWN_TIMEOUT_MS = 8_000;

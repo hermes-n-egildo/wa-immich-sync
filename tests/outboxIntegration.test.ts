@@ -90,12 +90,14 @@ describe('regression: media captured while Immich is unreachable must survive an
       ensureAlbum: vi.fn(async () => 'album-1'),
       addToAlbum: vi.fn(async () => undefined),
     };
-    const drain = startDrain({ immich, outbox, logger, ...drainSettings, autoStart: false });
+    let clock = 1_000;
+    const drain = startDrain({ immich, outbox, logger, ...drainSettings, autoStart: false, now: () => clock });
 
     // Repeated failed attempts across a whole outage window — nothing is
     // dropped, the row and its bytes stay exactly where they were.
     for (const at of [1_000, 100_000, 200_000]) {
-      expect(await drain.tickAt(at)).toEqual({ uploaded: 0, deferred: 1, dropped: 0 });
+      clock = at;
+      expect(await drain.tick()).toEqual({ uploaded: 0, deferred: 1, dropped: 0 });
     }
     expect(outbox.depth()).toBe(1);
     expect(dedup.has('g@g.us:A1')).toBe(false);
@@ -104,13 +106,15 @@ describe('regression: media captured while Immich is unreachable must survive an
 
     // Immich comes back.
     immichUp = true;
-    expect(await drain.tickAt(10_000_000)).toEqual({ uploaded: 1, deferred: 0, dropped: 0 });
+    clock = 10_000_000;
+    expect(await drain.tick()).toEqual({ uploaded: 1, deferred: 0, dropped: 0 });
 
     expect(dedup.has('g@g.us:A1')).toBe(true);
     expect(outbox.depth()).toBe(0);
     expect(existsSync(row.filePath)).toBe(false);
 
     await drain.stop();
+    dedup.close();
   });
 });
 

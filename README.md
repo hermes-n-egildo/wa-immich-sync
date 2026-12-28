@@ -207,6 +207,138 @@ unless a newer matching rename confirms the name on this connection. A group tha
 did not match when the connection opened is picked up at the next reconnect. Files
 that come from a chat export get no reactions.
 
+## Multiple Immich accounts, one WhatsApp connection
+
+Keep one daemon, one WhatsApp pairing and one persistent data volume. Set a
+single `IMMICH_URL` for your server and `IMMICH_ROUTING_FILE` for account routing.
+Each exact group JID selects one account; several groups may select the same
+account. Unconfigured groups are rejected before downloading media. Direct
+messages and routing by group name are not enabled in this mode.
+
+Each owner creates their own Immich API key with `asset.upload`, `album.read`,
+`album.create`, `albumAsset.create` and `user.read`. The last permission verifies
+that a matching album belongs to the API-key owner; a same-name album shared by
+another user is never selected. Put each key in a separate readable file
+with mode `0600` or `0400` (no group/other access). The file contains only the key
+and an optional trailing newline. Keep keys out of Git and the routing JSON.
+
+Start with [routing.example.json](routing.example.json):
+
+```json
+{
+  "version": 1,
+  "targets": {
+    "alice": { "apiKeyFile": "/run/secrets/immich-alice" },
+    "bob": { "apiKeyFile": "/run/secrets/immich-bob" }
+  },
+  "routes": {
+    "111111111111111@g.us": { "target": "alice", "album": "WhatsApp" },
+    "222222222222222@g.us": { "target": "bob", "album": "WhatsApp" }
+  }
+}
+```
+
+Mount the config and key files read-only into the existing container, outside
+`OUTBOX_DIR`, and add `IMMICH_ROUTING_FILE=/app/config/routing.json` to its environment.
+`apiKeyFile` paths are absolute or relative to the routing file's directory.
+For bind-mounted secrets, the container's UID must be able to read them; some
+Compose secret mounts have world-readable defaults, which this loader rejects.
+Use a mode-preserving private bind mount or configure the mount permissions.
+A missing, unreadable, exposed or invalid key makes only that target unavailable;
+its media stays pinned and queued while healthy accounts start and drain. Logs
+identify the target with a sanitized reason. Fix the file and restart to reload
+keys. Invalid routing structure or unknown target references still stop startup.
+
+The routing file replaces `WHITELIST_GROUPS`, `IMMICH_API_KEY` and the global
+`BACKFILL_GROUP_JID`. Other settings, including media types, backfill history,
+reactions and health monitoring, still apply. Omit `album` to use the usual album
+mode and group name; `"album": ""` disables filing for that route. Add
+`"backfill": true` only to a trusted exact group that may submit chat-export ZIPs
+into that target. All members of that group can import into its selected account.
+A ZIP caption selects only an album within that account; it cannot select another
+account. Captionless ZIPs use the route's album or `SINGLE_ALBUM_NAME`/`WhatsApp Backfill`.
+
+Configuration is loaded at startup. Restart the daemon after adding a user or
+route; keep the existing auth volume and do not pair again. Give the new owner a
+key file, add a target and their group route, restart, then send one fresh photo.
+Verify it in that owner's Immich timeline and album. If reactions are enabled,
+verify ⏳ changes to ✅ after the upload and album entry. Send only to groups whose
+members have agreed to the configured destination.
+
+Queued rows remember their target and album, so editing a group route cannot
+redirect an existing upload. Replayed live history already captured for any target
+is skipped; new messages follow the current route. Durable destination receipts
+survive terminal staged-file drops: a dropped live message can only be recaptured
+when its group again selects its original owner, retaining its original album.
+Replayed ZIP submissions also retain their first destination and album; send a
+fresh ZIP message to intentionally import the same content for another owner.
+Explicit ZIP/folder imports
+remain deduplicated per target. Each target has its own credentials and album cache;
+a rejected/missing account retains its files and retries without blocking healthy
+accounts, including work arriving after another upload stalls. Asset uploads
+have a 15-minute deadline; set `IMMICH_UPLOAD_TIMEOUT_MS` to a positive number of
+milliseconds for large videos or slow links. Metadata requests keep a 30-second
+deadline. `npm run status` includes pending and synced counts by target.
+Use the canonical `IMMICH_URL`: routed requests reject HTTP redirects, retaining
+uploads for retry without forwarding credentials or media to another location.
+Reaction retries show the original capture’s account status while the group is
+still authorized, even if its route later selects another owner.
+
+**Keep target IDs tied to the same Immich owner permanently.** Rotate a key only
+for that same owner. Use a new target ID for a different account; changing the key
+or server behind an occupied target can redirect its queued private media.
+
+### Upgrade an existing single-account instance
+
+Stop it first and preserve a consistent copy of its media database and staged
+outbox before upgrading. The first start migrates existing media rows atomically
+to target `default`, preserving paths, retries, timestamps and upload results.
+If enabling routing on an existing database, include a `default` target with a
+key for the original owner, even if all new group routes use other target IDs.
+Without it, old queued rows remain retained and deferred; no other account is
+used as a fallback. Turning routing off likewise retains non-default queued rows.
+Once routing has been enabled, the database retains its protected client policy:
+env-only mode uses the original `default` key with owned-album verification,
+redirect refusal and bounded requests. Keep the same original owner/server and
+all five routed key permissions, including `user.read`, after that config rollback.
+Databases that have never enabled routing keep the legacy client behavior.
+The daemon checks this policy before each queued attempt, including when a
+routed CLI import enables it while an env-only daemon is already running.
+Existing login data is unchanged by this migration.
+
+Old folder/ZIP imports store content digests without a WhatsApp submission ID.
+Every legacy media-schema upgrade records a durable ZIP cutover time, including
+empty databases: old imports may have been uploaded and later dropped without
+leaving a local row. In routing mode, an unrecognized ZIP submission must have a
+WhatsApp timestamp strictly after that time; older or undated submissions are
+rejected before download with a request to send a fresh ZIP message. This applies
+even when routing is enabled on a later restart. Known receipts keep their
+original target. `npm run status` shows the cutover. Send a fresh ZIP after the
+upgrade to confirm its intended owner; exported photos may still be old.
+Unrecognized live media from before that cutover (or missing a timestamp) also
+cannot enter a non-default account: a terminal drop may have erased its legacy
+row. Send it as a fresh message for the new owner. The original `default` owner
+can still recover older live media; known receipts retain their original owner.
+The status command opens an existing media database read-only and supports both
+schemas; inspecting it does not migrate or disrupt a running legacy daemon.
+
+Folder imports select a destination explicitly when more than one target exists:
+
+```bash
+npm run import -- /path/to/export --target alice --album "Older Photos"
+```
+
+The same imported bytes can be queued independently for different accounts;
+deduplication and staged files are scoped to the selected target. Legacy config
+without `IMMICH_ROUTING_FILE` keeps working with its original defaults.
+
+Every binary downgrade after this schema migration requires restoring a consistent
+pre-migration media DB/outbox backup while stopped, even when only `default`
+exists and routing was never enabled. Older binaries cannot write the new
+composite keys. Keep the current binary when reverting only routing configuration.
+Never restore old WhatsApp
+login data; it advances independently.
+
 ## Media that arrives late
 
 WhatsApp deletes media from its servers after some time. If a photo or video is already gone when

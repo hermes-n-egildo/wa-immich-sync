@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "targets": {
+    "default": { "apiKeyFile": "/run/secrets/immich-existing-owner" },
+    "alice": { "apiKeyFile": "/run/secrets/immich-alice" },
+    "bob": { "apiKeyFile": "/run/secrets/immich-bob" }
+  },
+  "routes": {
+    "111111111111111@g.us": { "target": "alice", "album": "WhatsApp" },
+    "222222222222222@g.us": { "target": "bob", "album": "WhatsApp" },
+    "333333333333333@g.us": { "target": "alice", "album": "Older Photos", "backfill": true }
+  }
+}

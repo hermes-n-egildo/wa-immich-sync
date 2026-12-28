@@ -1,5 +1,6 @@
 import { openDb } from './db.ts';
 import Database from 'better-sqlite3';
+import { migrateTargets } from './targetSchema.ts';
 
 export interface GroupCount {
   group_jid: string;
@@ -16,14 +17,19 @@ export class DedupStore {
 
   constructor(pathOrDb: string | Database.Database) {
     this.db = typeof pathOrDb === 'string' ? openDb(pathOrDb) : pathOrDb;
+    migrateTargets(this.db);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS synced (
-        message_id      TEXT PRIMARY KEY,
+        target_id       TEXT NOT NULL DEFAULT 'default',
+        source          TEXT NOT NULL DEFAULT 'whatsapp',
+        message_id      TEXT NOT NULL,
         group_jid       TEXT NOT NULL,
         immich_asset_id TEXT,
         status          TEXT NOT NULL,
-        created_at      INTEGER NOT NULL
-      )
+        created_at      INTEGER NOT NULL,
+        PRIMARY KEY(target_id, source, message_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_synced_message ON synced(source, message_id);
     `);
     // Additive, idempotent migration. `created_at` records when a row was
     // *synced*; gap detection needs when the message was *sent*, and the two
@@ -38,8 +44,13 @@ export class DedupStore {
     }
   }
 
-  has(messageId: string): boolean {
-    return this.db.prepare('SELECT 1 FROM synced WHERE message_id = ?').get(messageId) !== undefined;
+  /** Live history must not recapture an existing WhatsApp message under a new owner. */
+  hasAnyTarget(messageId: string): boolean {
+    return this.db.prepare("SELECT 1 FROM synced WHERE message_id = ? AND source = 'whatsapp' LIMIT 1").get(messageId) !== undefined;
+  }
+
+  has(messageId: string, targetId = 'default'): boolean {
+    return this.db.prepare("SELECT 1 FROM synced WHERE message_id = ? AND target_id = ? AND source = 'whatsapp'").get(messageId, targetId) !== undefined;
   }
 
   /**
@@ -53,14 +64,19 @@ export class DedupStore {
     immichAssetId: string,
     status: string,
     capturedAt?: number,
+    targetId = 'default',
   ): void {
     this.db
       .prepare(
         `INSERT OR REPLACE INTO synced
-           (message_id, group_jid, immich_asset_id, status, created_at, captured_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+           (message_id, group_jid, immich_asset_id, status, created_at, captured_at, target_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(messageId, groupJid, immichAssetId, status, Date.now(), capturedAt ?? null);
+      .run(messageId, groupJid, immichAssetId, status, Date.now(), capturedAt ?? null, targetId);
+  }
+
+  countByTarget(): { target_id: string; c: number }[] {
+    return this.db.prepare('SELECT target_id, COUNT(*) AS c FROM synced GROUP BY target_id').all() as { target_id: string; c: number }[];
   }
 
   count(): number {

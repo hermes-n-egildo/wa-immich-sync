@@ -3,7 +3,7 @@ import type { AppConfig } from './types.ts';
 import type { OverlapGuard } from './sync/staging.ts';
 
 let dotenvLoaded = false;
-function ensureDotenv(): void {
+export function ensureDotenv(): void {
   if (dotenvLoaded) return;
   // Under Vitest, never read the on-disk .env — tests set process.env
   // explicitly and a real .env would clobber that and break isolation.
@@ -50,26 +50,26 @@ const appConfigSchema = z.object({
 });
 
 /** Load and validate sync settings from environment variables (see .env.example). */
-export function loadConfig(): AppConfig {
+export function loadConfig(routedGroups?: string[]): AppConfig {
   ensureDotenv();
   return appConfigSchema.parse({
-    whitelist: splitList(process.env.WHITELIST_GROUPS),
+    whitelist: routedGroups ?? splitList(process.env.WHITELIST_GROUPS),
     mediaTypes: splitList(process.env.MEDIA_TYPES || 'image,video'),
     backfill: parseBool(process.env.BACKFILL, true),
     albumMode: process.env.ALBUM_MODE?.trim() || 'per-group',
     singleAlbumName: process.env.SINGLE_ALBUM_NAME?.trim() || undefined,
-    backfillGroupJid: process.env.BACKFILL_GROUP_JID?.trim() || undefined,
+    backfillGroupJid: routedGroups ? undefined : process.env.BACKFILL_GROUP_JID?.trim() || undefined,
     reactionEmoji: process.env.SYNC_REACTION_EMOJI?.trim() || undefined,
     storedReactionEmoji: process.env.STORED_REACTION_EMOJI?.trim() || undefined,
   });
 }
 
 /** Immich connection settings — required for the sync daemon. */
-export function loadImmichEnv(): { immichUrl: string; immichApiKey: string } {
+export function loadImmichEnv(requireApiKey = true): { immichUrl: string; immichApiKey: string } {
   ensureDotenv();
   const schema = z.object({
     IMMICH_URL: z.string().url(),
-    IMMICH_API_KEY: z.string().min(1),
+    IMMICH_API_KEY: requireApiKey ? z.string().min(1) : z.string().default(''),
   });
   const e = schema.parse(process.env);
   return { immichUrl: e.IMMICH_URL.replace(/\/+$/, ''), immichApiKey: e.IMMICH_API_KEY };
@@ -155,11 +155,12 @@ export function getHealthMonitorSettings(): { intervalMs: number } {
  * then refuses to boot on, leaving it undrained. Defined once here, rather
  * than inlined at each call site, so the call sites cannot drift apart again.
  */
-export function outboxGuards(): OverlapGuard[] {
+export function outboxGuards(files: string[] = []): OverlapGuard[] {
   return [
     { label: 'DEDUP_DB', path: getDedupDb() },
     { label: 'WA_AUTH_DIR', path: getWaAuthDir() },
     { label: 'HEALTH_FILE', path: getHealthFile() },
+    ...files.map((path) => ({ label: 'routing or credential file', path })),
   ];
 }
 
@@ -187,4 +188,11 @@ export function getDrainSettings(): {
     dropAfterAttempts: intEnv('DRAIN_DROP_AFTER_ATTEMPTS', 3),
     maxDropsPerTick: intEnv('DRAIN_MAX_DROPS_PER_TICK', 5),
   };
+}
+
+
+/** Routed asset POST deadline; metadata calls have a separate short deadline. */
+export function getImmichUploadTimeoutMs(): number {
+  ensureDotenv();
+  return Math.min(intEnv('IMMICH_UPLOAD_TIMEOUT_MS', 15 * 60_000), 2_147_483_647);
 }

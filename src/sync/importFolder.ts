@@ -5,6 +5,7 @@ import { extname, join, relative } from 'node:path';
 import type { DedupStore } from './dedupStore.ts';
 import type { OutboxStore } from './outboxStore.ts';
 import { stageFile } from './staging.ts';
+import { stageIdentity } from './targetSchema.ts';
 
 // `kind` was dropped from here: it only ever fed MediaItem.kind, and nothing
 // in the outbox-based import path (this file) constructs a MediaItem —
@@ -36,6 +37,7 @@ export interface ImportStats {
 }
 
 export interface ImportDeps {
+  targetId?: string;
   outbox: Pick<OutboxStore, 'has' | 'enqueue'>;
   dedup: Pick<DedupStore, 'has'>;
   /** Directory staged media is written to. */
@@ -130,11 +132,11 @@ export async function importFolder(folder: string, deps: ImportDeps): Promise<Im
     // in Immich, but outbox.has only means it is staged and awaiting upload —
     // conflating the two under one counter misreports hundreds of not-yet-
     // uploaded photos as "already-synced" whenever the drain is behind.
-    if (deps.dedup.has(messageId)) {
+    if (deps.dedup.has(messageId, deps.targetId)) {
       stats.skippedSynced += 1;
       continue;
     }
-    if (deps.outbox.has(messageId)) {
+    if (deps.outbox.has(messageId, deps.targetId)) {
       stats.skippedQueued += 1;
       continue;
     }
@@ -152,9 +154,10 @@ export async function importFolder(folder: string, deps: ImportDeps): Promise<Im
       // Bytes to disk FIRST, row second — same ordering as the live ingest
       // path in ./ingest.ts. A crash between the two leaves an orphan file
       // (swept at startup), never a row without its media.
-      const filePath = await stageFile(deps.outboxDir, messageId, buffer);
+      const filePath = await stageFile(deps.outboxDir, stageIdentity(messageId, deps.targetId), buffer);
       try {
         deps.outbox.enqueue({
+          ...(deps.targetId ? { targetId: deps.targetId } : {}),
           messageId,
           groupJid: 'import',
           albumName: deps.albumName,
