@@ -76,14 +76,17 @@ export class DedupStore {
   /**
    * Newest known message per group (by created_at), used to seed the backfill
    * cursor when WhatsApp's on-connect history sync is unavailable. Returns the
-   * raw WhatsApp message id (the part after the `jid:` prefix).
+   * raw WhatsApp message id (the part after the `jid:` prefix). Ties return any
+   * one of the messages with that newest timestamp.
    */
   newestByGroup(): { group_jid: string; raw_id: string; created_at: number }[] {
+    // A single built-in MAX() selects bare columns from a row with that maximum:
+    // https://sqlite.org/lang_select.html#bareagg. Group once instead of rescanning
+    // the table for every synced row, which blocks reconnects on large histories.
     const rows = this.db
       .prepare(
-        `SELECT group_jid, message_id, created_at FROM synced s
+        `SELECT group_jid, message_id, MAX(created_at) AS created_at FROM synced
          WHERE group_jid LIKE '%@g.us'
-           AND created_at = (SELECT MAX(created_at) FROM synced WHERE group_jid = s.group_jid)
          GROUP BY group_jid`,
       )
       .all() as { group_jid: string; message_id: string; created_at: number }[];

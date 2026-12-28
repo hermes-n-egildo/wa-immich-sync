@@ -86,4 +86,54 @@ describe('DedupStore', () => {
     const row = db.prepare('SELECT captured_at FROM synced WHERE message_id = ?').get('g@g.us:A1');
     expect(row).toEqual({ captured_at: 1_700_000_000_000 });
   });
+
+  describe('newestByGroup()', () => {
+    it('returns no anchors for an empty store', () => {
+      const store = new DedupStore(':memory:');
+      try { expect(store.newestByGroup()).toEqual([]); } finally { store.close(); }
+    });
+
+    it('pairs each group maximum sync time with its message and excludes non-group records', () => {
+      const db = openDb(':memory:');
+      const store = new DedupStore(db);
+      try {
+        const insert = db.prepare(`INSERT INTO synced
+          (message_id, group_jid, immich_asset_id, status, created_at, captured_at)
+          VALUES (?, ?, 'asset', 'created', ?, ?)`);
+        // Insertion order and send time deliberately disagree with sync time.
+        insert.run('family@g.us:NEW:WITH:COLONS', 'family@g.us', 500, 1);
+        insert.run('family@g.us:OLDER', 'family@g.us', 100, 9_000);
+        insert.run('friends@g.us:LATEST', 'friends@g.us', 700, null);
+        insert.run('friends@g.us:OLDER', 'friends@g.us', 200, 8_000);
+        for (const jid of ['import', 'user@s.whatsapp.net', 'family@g.us.backup']) {
+          insert.run(`${jid}:IGNORED`, jid, 10_000, null);
+        }
+        expect(store.newestByGroup().sort((a, b) => a.group_jid.localeCompare(b.group_jid))).toEqual([
+          { group_jid: 'family@g.us', raw_id: 'NEW:WITH:COLONS', created_at: 500 },
+          { group_jid: 'friends@g.us', raw_id: 'LATEST', created_at: 700 },
+        ]);
+      } finally { db.close(); }
+    });
+
+    it('returns one actual newest message per group when timestamps tie', () => {
+      const db = openDb(':memory:');
+      const store = new DedupStore(db);
+      try {
+        const insert = db.prepare(`INSERT INTO synced
+          (message_id, group_jid, status, created_at) VALUES (?, ?, 'duplicate', ?)`);
+        for (const jid of ['one@g.us', 'two@g.us']) {
+          insert.run(`${jid}:TIED_A`, jid, 700);
+          insert.run(`${jid}:OLD`, jid, 100);
+          insert.run(`${jid}:TIED_B`, jid, 700);
+        }
+        const rows = store.newestByGroup();
+        expect(rows).toHaveLength(2);
+        expect(new Set(rows.map((r) => r.group_jid))).toEqual(new Set(['one@g.us', 'two@g.us']));
+        for (const row of rows) {
+          expect(row.created_at).toBe(700);
+          expect(['TIED_A', 'TIED_B']).toContain(row.raw_id);
+        }
+      } finally { db.close(); }
+    });
+  });
 });
