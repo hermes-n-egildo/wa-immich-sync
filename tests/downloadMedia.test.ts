@@ -15,7 +15,7 @@ async function encrypted(content: string): Promise<Uint8Array> {
   return Buffer.concat([data, createHmac('sha256', macKey!).update(iv).update(data).digest().subarray(0, 10)]);
 }
 
-function setup(updateMediaMessage: (m: WAMessage) => Promise<WAMessage>, status = 410) {
+function setup(updateMediaMessage: (m: WAMessage) => Promise<WAMessage>, status = 410, signal?: AbortSignal) {
   const body = encrypted('photo');
   const fetched = vi.fn(async (url: unknown) =>
     String(url).includes('/new') ? new Response(new Uint8Array(await body)) : new Response(null, { status }),
@@ -26,7 +26,7 @@ function setup(updateMediaMessage: (m: WAMessage) => Promise<WAMessage>, status 
   const sock = { updateMediaMessage: vi.fn(updateMediaMessage) };
   const logger = { info: vi.fn(), error: vi.fn() };
   const extract = () =>
-    extractMedia(sock, m, config, 'Fam', { logger, retry: { sleep: async () => {} }, reuploadTimeoutMs: 20 });
+    extractMedia(sock, m, config, 'Fam', { logger, signal, retry: { sleep: async () => {} }, reuploadTimeoutMs: 20 });
   return { extract, sock, logger, fetched };
 }
 afterEach(() => vi.unstubAllGlobals());
@@ -56,6 +56,53 @@ it('gives up when the phone does not answer, and asks only once', async () => {
   await expect(extract()).rejects.toThrow('media has expired');
   expect(sock.updateMediaMessage).toHaveBeenCalledOnce();
   expect(fetched).toHaveBeenCalledOnce();
+});
+
+it('does not fetch again after authorization is revoked during a phone request', async () => {
+  vi.useFakeTimers();
+  const controller = new AbortController();
+  let answer!: () => void;
+  try {
+    const { extract, sock, fetched } = setup((m) => new Promise((resolve) => {
+      answer = () => {
+        m.message!.imageMessage!.directPath = '/new';
+        resolve(m);
+      };
+    }), 410, controller.signal);
+    const done = extract().catch((err: Error) => err);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sock.updateMediaMessage).toHaveBeenCalledOnce();
+    controller.abort(new Error('group excluded'));
+    answer();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await done).toBe(controller.signal.reason);
+    expect(fetched).toHaveBeenCalledOnce();
+    expect(sock.updateMediaMessage).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { vi.useRealTimers(); }
+});
+
+it('rejects a phone reply after the deadline even when its timer has not fired', async () => {
+  vi.useFakeTimers();
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+  let answer!: () => void;
+  try {
+    const { extract, fetched } = setup((m) => new Promise((resolve) => {
+      answer = () => {
+        m.message!.imageMessage!.directPath = '/new';
+        resolve(m);
+      };
+    }));
+    const done = extract().catch((err: Error) => err);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(typeof answer).toBe('function');
+    clock.mockReturnValue(21);
+    answer();
+    await vi.advanceTimersByTimeAsync(0);
+    expect((await done as Error).message).toContain('media has expired');
+    expect(fetched).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { clock.mockRestore(); vi.useRealTimers(); }
 });
 
 it('shares one recovery deadline across disconnects and stops retrying when it expires', async () => {

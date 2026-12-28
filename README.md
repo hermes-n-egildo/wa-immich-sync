@@ -231,8 +231,14 @@ membership cannot be pulled through the live connection at all. Two reliable opt
 2. On a phone that **has** the photos: WhatsApp → the source chat → **Export chat → Attach Media**.
 3. Send the resulting `.zip` into the backfill group **as a Document** (not as photos — documents
    are not recompressed, so original files and dates are preserved). Optionally set the message
-   **caption** to the target album name (otherwise a default album is used).
+   **caption** to the target album name. The default is the first resolved whitelist group's name;
+   until a matching group is found, it is `SINGLE_ALBUM_NAME` or `WhatsApp Backfill`. On first connection,
+   a captionless ZIP downloads immediately and waits for the group lookup before choosing its album.
 4. The bot downloads, unzips, imports every photo/video, and replies with a summary.
+
+ZIP imports run one at a time without holding up normal photos in the same delivery batch.
+The configured backfill JID authorizes ZIP imports only; normal photos in that group still need
+to match `WHITELIST_GROUPS`.
 
 ### Option B — import a folder directly (CLI)
 

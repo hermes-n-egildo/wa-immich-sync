@@ -20,8 +20,9 @@ export async function requestMediaReupload(
   sock: ReuploadSocket,
   message: WAMessage,
   signal: AbortSignal,
+  assertActive: () => void = () => signal.throwIfAborted(),
 ): Promise<WAMessage> {
-  signal.throwIfAborted();
+  assertActive();
   const content = assertMediaContent(message.message);
   const me = sock.authState.creds.me?.id;
   if (!me || !content.mediaKey) throw new Error('media reupload needs a linked device and media key');
@@ -45,6 +46,7 @@ export async function requestMediaReupload(
     const complete = () => {
       if (finished || !sent || !directPath) return;
       try {
+        assertActive();
         const url = getUrlFromDirectPath(directPath, sock.getMediaHost());
         content.directPath = directPath;
         content.url = url;
@@ -68,6 +70,7 @@ export async function requestMediaReupload(
       const result = updates.find(({ key }) => key.id === message.key.id && key.remoteJid === message.key.remoteJid);
       if (!result) return;
       try {
+        assertActive();
         if (result.error) throw new Error('the phone could not upload the expired media again');
         if (!result.media) throw new Error('media reupload response is missing');
         const media = decryptMediaRetryData(result.media, content.mediaKey!, message.key.id!);
@@ -86,6 +89,7 @@ export async function requestMediaReupload(
     signal.addEventListener('abort', onAbort, { once: true });
     if (signal.aborted) return onAbort();
     try {
+      assertActive();
       void sock.sendNode(node).then(() => { sent = true; complete(); }, fail);
     } catch (err) {
       fail(err);

@@ -64,9 +64,13 @@ type IngestSock = MediaRequester;
 export function createIngest(deps: IngestDeps) {
   let whitelist = new Map<string, GroupConfig>();
   const extract = deps.extract ?? extractMedia;
+  const downloads = new Set<{ jid: string; controller: AbortController }>();
 
   function setGroups(groups: GroupConfig[]): void {
     whitelist = new Map(groups.map((g) => [g.jid, g]));
+    for (const active of downloads) {
+      if (!whitelist.has(active.jid)) active.controller.abort(new Error('media group is no longer whitelisted'));
+    }
   }
 
   function albumNameFor(group: GroupConfig): string {
@@ -98,7 +102,16 @@ export function createIngest(deps: IngestDeps) {
       return 'skipped-dedup';
     }
 
-    const item = await extract(sock, m, deps.config, group.name, deps.extractDeps);
+    const active = { jid, controller: new AbortController() };
+    downloads.add(active);
+    let item;
+    try {
+      const external = deps.extractDeps?.signal;
+      item = await extract(sock, m, deps.config, group.name, {
+        ...deps.extractDeps,
+        signal: external ? AbortSignal.any([external, active.controller.signal]) : active.controller.signal,
+      });
+    } finally { downloads.delete(active); }
     if (!item) {
       // Surface WHAT was skipped — silent drops of unsupported media (e.g.
       // images sent as documents) are otherwise indistinguishable from text.
@@ -116,115 +129,114 @@ export function createIngest(deps: IngestDeps) {
       return 'skipped-no-media';
     }
 
-    // A replacement connection can exclude the group while bytes are in flight.
-    // The latest completed lookup controls any new durable capture.
-    group = whitelist.get(jid);
-    if (!group) return 'skipped-not-whitelisted';
-
-    // Re-check after the download: a concurrent upsert ('notify' then 'append'
-    // carrying the same message) may have queued it while we awaited the bytes.
-    if (known(item.messageId)) {
-      deps.logger.debug?.({ messageId: item.messageId }, 'dedup skip');
-      return 'skipped-dedup';
-    }
-
-    try {
-      // Bytes to disk FIRST, row second. A crash between the two leaves an
-      // orphan file (swept at startup), never a row without its media.
-      //
-      // Retried, unlike the enqueue below: a staging write fails on ENOSPC,
-      // on a bind mount that is not ready yet, or on a transient EBUSY, and
-      // all three clear on their own. Before this, a single failure returned
-      // 'error' and the message was gone — no outbox row, so nothing retried
-      // it, and nothing re-delivers it either (live upserts carry only new
-      // traffic, and startBackfill pages away from it). The bytes are already
-      // in memory here, so retrying costs no bandwidth.
-      const filePath = await withRetry(() => staging.stageFile(deps.outboxDir, item.messageId, item.buffer), {
-        retries: deps.stageRetries ?? 3,
-        baseDelayMs: 500,
-        maxDelayMs: 5_000,
-        onRetry: (err, attempt) =>
-          deps.logger.warn(
-            { messageId: item.messageId, attempt, err: (err as Error).message },
-            'staging failed, retrying',
-          ),
-      });
+    return serialize(item.messageId, async () => {
+      // A replacement connection can exclude the group while bytes are in flight.
+      // The latest completed lookup controls any new durable capture.
       group = whitelist.get(jid);
-      if (!group) {
-        // Another delivery may already have committed this same staged path.
-        if (!deps.outbox.has(item.messageId)) await rm(filePath, { force: true });
-        return 'skipped-not-whitelisted';
+      if (!group) return 'skipped-not-whitelisted';
+
+      // Re-check after the download: a concurrent upsert ('notify' then 'append'
+      // carrying the same message) may have queued it while we awaited the bytes.
+      if (known(item.messageId)) {
+        deps.logger.debug?.({ messageId: item.messageId }, 'dedup skip');
+        return 'skipped-dedup';
       }
+
       try {
-        deps.outbox.enqueue({
-          messageId: item.messageId,
-          groupJid: item.groupJid,
-          albumName: albumNameFor(group),
-          filePath,
-          fileName: item.fileName,
-          mimeType: item.mimeType,
-          capturedAt: item.timestamp.getTime(),
-          createdAt: Date.now(),
+        // Bytes to disk FIRST, row second. A crash between the two leaves an
+        // orphan file (swept at startup), never a row without its media.
+        //
+        // Retried, unlike the enqueue below: a staging write fails on ENOSPC,
+        // on a bind mount that is not ready yet, or on a transient EBUSY, and
+        // all three clear on their own. Before this, a single failure returned
+        // 'error' and the message was gone — no outbox row, so nothing retried
+        // it, and nothing re-delivers it either (live upserts carry only new
+        // traffic, and startBackfill pages away from it). The bytes are already
+        // in memory here, so retrying costs no bandwidth.
+        const filePath = await withRetry(() => staging.stageFile(deps.outboxDir, item.messageId, item.buffer), {
+          retries: deps.stageRetries ?? 3,
+          baseDelayMs: 500,
+          maxDelayMs: 5_000,
+          onRetry: (err, attempt) =>
+            deps.logger.warn(
+              { messageId: item.messageId, attempt, err: (err as Error).message },
+              'staging failed, retrying',
+            ),
         });
+        group = whitelist.get(jid);
+        if (!group) {
+          // Another delivery may already have committed this same staged path.
+          if (!deps.outbox.has(item.messageId)) await rm(filePath, { force: true });
+          return 'skipped-not-whitelisted';
+        }
+        try {
+          deps.outbox.enqueue({
+            messageId: item.messageId,
+            groupJid: item.groupJid,
+            albumName: albumNameFor(group),
+            filePath,
+            fileName: item.fileName,
+            mimeType: item.mimeType,
+            capturedAt: item.timestamp.getTime(),
+            createdAt: Date.now(),
+          });
+        } catch (err) {
+          // The row never landed, so nothing will ever reference these bytes.
+          // Drop them now rather than leaving an orphan for the startup sweep —
+          // this daemon is meant to run unattended for weeks. Not retried: an
+          // enqueue failure is a schema or constraint fault, and repeating an
+          // identical INSERT cannot change the outcome.
+          await rm(filePath, { force: true }).catch(() => {});
+          throw err;
+        }
+        deps.logger.info({ messageId: item.messageId, group: group.name, kind: item.kind }, 'queued');
       } catch (err) {
-        // The row never landed, so nothing will ever reference these bytes.
-        // Drop them now rather than leaving an orphan for the startup sweep —
-        // this daemon is meant to run unattended for weeks. Not retried: an
-        // enqueue failure is a schema or constraint fault, and repeating an
-        // identical INSERT cannot change the outcome.
-        await rm(filePath, { force: true }).catch(() => {});
-        throw err;
+        // Pass the whole error so pino's serializer keeps the type and stack.
+        deps.logger.error(
+          { err, code: (err as NodeJS.ErrnoException).code },
+          `ingest failed for ${item.messageId}`,
+        );
+        // Report it: this is the one loss path the outbox cannot absorb.
+        try {
+          deps.onCaptureFailed?.({
+            messageId: item.messageId,
+            groupJid: item.groupJid,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        } catch (notifyErr) {
+          // A broken notifier must not also swallow the outcome below.
+          deps.logger.warn(
+            { err: notifyErr instanceof Error ? notifyErr.message : String(notifyErr) },
+            'onCaptureFailed threw',
+          );
+        }
+        return 'error';
       }
-      deps.logger.info({ messageId: item.messageId, group: group.name, kind: item.kind }, 'queued');
-    } catch (err) {
-      // Pass the whole error so pino's serializer keeps the type and stack.
-      deps.logger.error(
-        { err, code: (err as NodeJS.ErrnoException).code },
-        `ingest failed for ${item.messageId}`,
-      );
-      // Report it: this is the one loss path the outbox cannot absorb.
+
       try {
-        deps.onCaptureFailed?.({
-          messageId: item.messageId,
-          groupJid: item.groupJid,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      } catch (notifyErr) {
-        // A broken notifier must not also swallow the outcome below.
+        deps.trackReaction?.(item.messageId, m.key);
+      } catch (err) {
         deps.logger.warn(
-          { err: notifyErr instanceof Error ? notifyErr.message : String(notifyErr) },
-          'onCaptureFailed threw',
+          { messageId: item.messageId, err: err instanceof Error ? err.message : String(err) },
+          'could not record the pending reaction',
         );
       }
-      return 'error';
-    }
 
-    try {
-      deps.trackReaction?.(item.messageId, m.key);
-    } catch (err) {
-      deps.logger.warn(
-        { messageId: item.messageId, err: err instanceof Error ? err.message : String(err) },
-        'could not record the pending reaction',
-      );
-    }
-
-    return 'queued';
+      return 'queued';
+    });
   }
 
-  // Duplicate deliveries share a deterministic staged path. Hold this lock through
-  // download, commit and cleanup so an abandoned attempt cannot unlink a later row.
+  // Downloads can recover through a usable duplicate. Only serialize ownership
+  // of the deterministic staged path, including commit and asynchronous cleanup.
   const pending = new Map<string, Promise<IngestOutcome>>();
-  function ingest(sock: IngestSock, m: WAMessage): Promise<IngestOutcome> {
-    const { remoteJid, id } = m.key ?? {};
-    if (!remoteJid || !id) return ingestOne(sock, m);
-    const key = `${remoteJid}:${id}`;
+  function serialize(key: string, capture: () => Promise<IngestOutcome>): Promise<IngestOutcome> {
     const previous = pending.get(key) ?? Promise.resolve();
-    const operation = previous.catch(() => {}).then(() => ingestOne(sock, m));
+    const operation = previous.catch(() => {}).then(capture);
     pending.set(key, operation);
     return operation.finally(() => {
       if (pending.get(key) === operation) pending.delete(key);
     });
   }
 
-  return { ingest, setGroups };
+  return { ingest: ingestOne, setGroups };
 }

@@ -152,3 +152,31 @@ it('the download deadline removes response listeners and ignores a late phone an
   expect(s.sendNode).toHaveBeenCalledOnce();
   expect(vi.getTimerCount()).toBe(0);
 });
+
+it.each(['response', 'send'])('does not publish when the deadline passes before %s but the timer is delayed', async (stage) => {
+  vi.useFakeTimers();
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+  let sent!: () => void;
+  const s = setup(stage === 'send' ? vi.fn(() => new Promise<void>((resolve) => { sent = resolve; })) : undefined);
+  try {
+    const run = mediaDownload({ updateMediaMessage: (m, signal, assertActive) => requestMediaReupload(s.sock, m, signal, assertActive) }, s.message, {
+      reuploadTimeoutMs: 20,
+      download: (async (m, _type, _options, ctx) => {
+        await ctx!.reuploadRequest(m);
+        return Buffer.from('photo');
+      }) as typeof import('@whiskeysockets/baileys').downloadMediaMessage,
+    });
+    const done = run().catch((err: Error) => err);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(s.sendNode).toHaveBeenCalledOnce();
+    if (stage === 'send') s.answer();
+    clock.mockReturnValue(21);
+    if (stage === 'send') sent();
+    else s.answer();
+    await vi.advanceTimersByTimeAsync(0);
+    expect((await done as Error).message).toContain('media has expired');
+    s.expectUnchanged();
+    s.expectClean();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { clock.mockRestore(); vi.useRealTimers(); }
+});

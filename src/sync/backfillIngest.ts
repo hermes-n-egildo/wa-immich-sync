@@ -23,6 +23,8 @@ export interface BackfillIngestDeps extends DownloadDeps {
   logger: IngestLogger;
   /** Album used when a zip arrives with no caption. */
   defaultAlbum: string;
+  /** Resolve the current default after downloading a captionless ZIP. */
+  resolveDefaultAlbum?: () => Promise<string>;
 }
 
 /** Locate a documentMessage through the common WhatsApp wrappers. */
@@ -47,6 +49,11 @@ function isZip(doc: NonNullable<AnyMsg>): boolean {
   return name.toLowerCase().endsWith('.zip') || mime.includes('zip');
 }
 
+export function isBackfillArchive(m: WAMessage): boolean {
+  const found = findDocument(m.message as AnyMsg);
+  return !!found?.doc && isZip(found.doc);
+}
+
 type DownloadSock = MediaRequester & Pick<WASocket, 'sendMessage'>;
 
 /**
@@ -66,14 +73,16 @@ export async function handleBackfillMessage(
   const found = findDocument(m.message as AnyMsg);
   if (!found?.doc || !isZip(found.doc)) return false;
 
-  const albumName = found.caption?.trim() || deps.defaultAlbum;
+  const caption = found.caption?.trim();
   const fileName: string = found.doc.fileName ?? 'archive.zip';
-  deps.logger.info({ fileName, album: albumName }, 'backfill: zip received, downloading');
+  deps.logger.info({ fileName }, 'backfill: zip received, downloading');
 
-  const tmp = mkdtempSync(join(tmpdir(), 'wa-backfill-'));
+  let tmp: string | undefined;
   try {
     const normalized = { key: m.key, message: { documentMessage: found.doc } } as WAMessage;
     const buffer = await mediaDownload(sock, normalized, deps)();
+    const albumName = caption || (deps.resolveDefaultAlbum ? await deps.resolveDefaultAlbum() : deps.defaultAlbum);
+    tmp = mkdtempSync(join(tmpdir(), 'wa-backfill-'));
 
     deps.logger.info({ bytes: buffer.length }, 'backfill: unzipping');
     new AdmZip(buffer).extractAllTo(tmp, /* overwrite */ true);
@@ -105,7 +114,7 @@ export async function handleBackfillMessage(
     deps.logger.error({ err: (err as Error).message }, 'backfill: ingest failed');
     if (jid) await sock.sendMessage(jid, { text: `❌ Backfill failed: ${(err as Error).message}` });
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    if (tmp) rmSync(tmp, { recursive: true, force: true });
   }
   return true;
 }

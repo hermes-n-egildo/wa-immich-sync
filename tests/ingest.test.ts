@@ -346,6 +346,7 @@ it('serializes duplicate cleanup and staging while unrelated messages can still 
   const actualFs = await vi.importActual<typeof fs>('node:fs/promises');
   const staging = await import('../src/sync/staging.ts');
   const actualStaging = await vi.importActual<typeof staging>('../src/sync/staging.ts');
+  vi.mocked(staging.stageFile).mockClear();
   let cleanupStarted = false;
   let release!: () => void;
   vi.mocked(fs.rm).mockImplementationOnce(async (...args) => {
@@ -367,8 +368,9 @@ it('serializes duplicate cleanup and staging while unrelated messages can still 
     expect(await ing.ingest(sock, msg('C'))).toBe('queued');
     duplicate = ing.ingest(sock, msg());
     await new Promise((resolve) => setImmediate(resolve));
-    // The duplicate must not start writing the path that cleanup still owns.
-    expect(extract).toHaveBeenCalledTimes(2);
+    // Duplicate downloads may finish, but cannot write a path cleanup still owns.
+    expect(extract).toHaveBeenCalledTimes(3);
+    expect(staging.stageFile).toHaveBeenCalledTimes(2);
     release();
     expect(await first).toBe('skipped-not-whitelisted');
     expect(await duplicate).toBe('queued');
@@ -390,4 +392,24 @@ it('releases the per-message capture lock after an extractor failure', async () 
     await expect(first).rejects.toThrow('Connection Closed');
     expect(await next).toBe('queued');
   } finally { db.close(); }
+});
+
+it('allows a usable duplicate to queue while the original download remains stalled', async () => {
+  const { ing, sock, extract, db, outbox } = setup();
+  let release!: () => void;
+  extract.mockImplementationOnce(() => new Promise((resolve) => { release = () => resolve(item()); }));
+  const stalled = ing.ingest(sock, msg());
+  let duplicate: ReturnType<typeof ing.ingest> | undefined;
+  try {
+    await expect.poll(() => typeof release).toBe('function');
+    duplicate = ing.ingest(sock, msg());
+    await expect.poll(() => outbox.has('g@g.us:A1'), { timeout: 500 }).toBe(true);
+    expect(await duplicate).toBe('queued');
+    release();
+    expect(await stalled).toBe('skipped-dedup');
+  } finally {
+    release?.();
+    await Promise.allSettled([stalled, ...(duplicate ? [duplicate] : [])]);
+    db.close();
+  }
 });

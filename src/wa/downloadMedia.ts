@@ -3,7 +3,7 @@ import { withRetry, type RetryOpts } from '../util/retry.ts';
 
 /** The deadline covers waiting for a connection as well as the phone's answer. */
 export interface MediaRequester {
-  updateMediaMessage: (message: WAMessage, signal: AbortSignal) => Promise<WAMessage>;
+  updateMediaMessage: (message: WAMessage, signal: AbortSignal, assertActive: () => void) => Promise<WAMessage>;
 }
 
 export interface DownloadDeps {
@@ -14,6 +14,8 @@ export interface DownloadDeps {
   reuploadTimeoutMs?: number;
   /** Omitted for single-attempt ZIP downloads; normal media supplies retry options. */
   retry?: RetryOpts;
+  /** Revoked when a completed group lookup no longer authorizes this download. */
+  signal?: AbortSignal;
 }
 
 const REUPLOAD_TIMEOUT_MS = 60_000;
@@ -22,16 +24,18 @@ const REUPLOAD_TIMEOUT_MS = 60_000;
 export class MediaReuploadTimeoutError extends Error {}
 
 /** Stop waiting and detach the abort listener even if a dependency ignores cancellation. */
-function cancellable<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
-  signal.throwIfAborted();
+function cancellable<T>(signal: AbortSignal, assertActive: () => void, work: () => Promise<T>): Promise<T> {
+  assertActive();
   return new Promise((resolve, reject) => {
     const clean = () => signal.removeEventListener('abort', abort);
     const abort = () => { clean(); reject(signal.reason); };
     signal.addEventListener('abort', abort, { once: true });
     void Promise.resolve().then(() => {
-      signal.throwIfAborted();
+      assertActive();
       return work();
-    }).then((value) => { clean(); resolve(value); }, (err) => { clean(); reject(err); });
+    }).then((value) => {
+      try { assertActive(); resolve(value); } catch (err) { reject(err); } finally { clean(); }
+    }, (err) => { clean(); reject(err); });
   });
 }
 
@@ -43,7 +47,7 @@ function cancellable<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T>
 export function mediaDownload(
   sock: MediaRequester,
   message: WAMessage,
-  { download = downloadMediaMessage, logger, reuploadTimeoutMs = REUPLOAD_TIMEOUT_MS, retry }: DownloadDeps = {},
+  { download = downloadMediaMessage, logger, reuploadTimeoutMs = REUPLOAD_TIMEOUT_MS, retry, signal: authorization }: DownloadDeps = {},
 ): () => Promise<Buffer> {
   let deadline: number | undefined;
   let gaveUp = false;
@@ -52,7 +56,14 @@ export function mediaDownload(
 
   return async () => {
     const controller = new AbortController();
-    const { signal } = controller;
+    const signal = authorization ? AbortSignal.any([controller.signal, authorization]) : controller.signal;
+    const assertActive = () => {
+      if (gaveUp || (deadline !== undefined && performance.now() >= deadline)) {
+        gaveUp = true;
+        controller.abort(expiredError());
+      }
+      signal.throwIfAborted();
+    };
     let timer: NodeJS.Timeout | undefined;
     const armDeadline = () => {
       deadline ??= performance.now() + reuploadTimeoutMs;
@@ -68,12 +79,12 @@ export function mediaDownload(
     };
     const reuploadRequest = (expired: WAMessage): Promise<WAMessage> => {
       armDeadline();
-      return cancellable(signal, () => sock.updateMediaMessage(expired, signal));
+      return cancellable(signal, assertActive, () => sock.updateMediaMessage(expired, signal, assertActive));
     };
     const sleep = async (ms: number): Promise<void> => {
       let sleepTimer: NodeJS.Timeout | undefined;
       try {
-        await cancellable(signal, () => retry?.sleep ? retry.sleep(ms) : new Promise<void>((resolve) => {
+        await cancellable(signal, assertActive, () => retry?.sleep ? retry.sleep(ms) : new Promise<void>((resolve) => {
           sleepTimer = setTimeout(resolve, ms);
         }));
       } finally { clearTimeout(sleepTimer); }
@@ -81,7 +92,7 @@ export function mediaDownload(
     try {
       // Calling this task again after a transient error retains the first deadline too.
       if (deadline !== undefined) armDeadline();
-      return await withRetry(() => cancellable(signal, () => download(
+      return await withRetry(() => cancellable(signal, assertActive, () => download(
         message, 'buffer', { options: { signal } }, { reuploadRequest, logger: { info } } as never,
       ) as Promise<Buffer>), {
         retries: 0,

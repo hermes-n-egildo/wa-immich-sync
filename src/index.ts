@@ -21,7 +21,7 @@ import { startDrain } from './sync/drain.ts';
 import { startReactions } from './sync/reactions.ts';
 import { ensureOutboxDirWritable, sweepOrphans } from './sync/staging.ts';
 import { OldestAnchors, startBackfill } from './sync/backfill.ts';
-import { handleBackfillMessage } from './sync/backfillIngest.ts';
+import { handleBackfillMessage, isBackfillArchive } from './sync/backfillIngest.ts';
 import { watchWhitelist } from './wa/whitelistWatch.ts';
 import { startWaClient } from './wa/client.ts';
 import { requestMediaReupload } from './wa/mediaReupload.ts';
@@ -202,6 +202,7 @@ async function main(): Promise<void> {
   let backfill: { stop: () => void } | null = null;
 
   let backfillDefaultAlbum = config.singleAlbumName ?? 'WhatsApp Backfill';
+  let backfillAlbumKnown = false;
 
   // WhatsApp can deliver the initial history batch ~200ms after connect —
   // before groupFetchAllParticipating() resolves the whitelist. Processing
@@ -223,18 +224,22 @@ async function main(): Promise<void> {
   // Messages held back by a connection that was lost are handled after that, and one
   // can take a while. So this uses the current connection, or waits for the next one.
   let connectionGate = createGate();
-  const requests: MediaRequester & Pick<WASocket, 'sendMessage'> = {
-    updateMediaMessage: async (m, signal) => {
+  const mediaRequests = (allowed: (jid: string) => boolean): MediaRequester & Pick<WASocket, 'sendMessage'> => ({
+    updateMediaMessage: async (m, signal, assertActive) => {
       while (!currentSock?.ws.isOpen) await connectionGate.wait(signal);
-      signal.throwIfAborted();
+      assertActive();
       const jid = m.key.remoteJid ?? '';
-      if (jid !== config.backfillGroupJid && !whitelistJids.has(jid)) {
+      if (!allowed(jid)) {
         throw new Error('media recovery group is no longer whitelisted');
       }
-      return requestMediaReupload(currentSock, m, signal);
+      return requestMediaReupload(currentSock, m, signal, assertActive);
     },
     sendMessage: (...args) => currentSock!.sendMessage(...args),
-  };
+  });
+  const requests = mediaRequests((jid) => whitelistJids.has(jid));
+  const zipRequests = mediaRequests((jid) => jid === config.backfillGroupJid);
+  const zipTasks = new Set<Promise<void>>();
+  let zipTail: Promise<void> = Promise.resolve();
 
   /** Everything that works from a list of the whitelisted groups, once that is known. */
   function watchGroups(sock: WASocket): void {
@@ -310,15 +315,25 @@ async function main(): Promise<void> {
       // Zip archives dropped in the dedicated backfill group are imported, not
       // treated as normal media. Exact jid only: a group's subject is chosen by
       // whoever created it, so it must never authorize a download.
-      if (config.backfillGroupJid && jid === config.backfillGroupJid) {
-        const handled = await handleBackfillMessage(requests, m, {
+      if (config.backfillGroupJid && jid === config.backfillGroupJid && isBackfillArchive(m)) {
+        const admittedAlbum = backfillAlbumKnown ? backfillDefaultAlbum : undefined;
+        const task = zipTail.then(() => handleBackfillMessage(zipRequests, m, {
           outbox,
           dedup,
           outboxDir,
           logger,
           defaultAlbum: backfillDefaultAlbum,
-        });
-        if (handled) return;
+          resolveDefaultAlbum: async () => {
+            if (admittedAlbum !== undefined) return admittedAlbum;
+            await waitForGroups();
+            return backfillDefaultAlbum;
+          },
+        })).then(() => {}).catch((err) => {
+          logger.warn({ err: (err as Error).message }, 'backfill task failed');
+        }).finally(() => zipTasks.delete(task));
+        zipTasks.add(task);
+        zipTail = task;
+        return;
       }
 
       await waitForGroups(jid);
@@ -365,6 +380,7 @@ async function main(): Promise<void> {
           whitelistJids.clear();
           for (const g of resolved) whitelistJids.add(g.jid);
           if (resolved[0]) backfillDefaultAlbum = resolved[0].name;
+          backfillAlbumKnown = true;
           logger.info(
             { count: resolved.length, groups: resolved.map((g) => g.name) },
             'whitelist resolved',
@@ -439,7 +455,7 @@ async function main(): Promise<void> {
         finish();
       }, GRACEFUL_SHUTDOWN_TIMEOUT_MS);
       timer.unref();
-      void drain.stop().finally(() => {
+      void Promise.allSettled([drain.stop(), ...zipTasks]).then(() => {
         clearTimeout(timer);
         finish();
       });

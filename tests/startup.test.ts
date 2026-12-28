@@ -387,3 +387,114 @@ it('imports an exact-JID backfill ZIP and following cached photo while name look
     expect(sockets[1]!.sendMessage).toHaveBeenCalledOnce();
   } finally { db.close(); }
 });
+
+it('preserves the resolved album for a captionless ZIP downloaded during the first lookup', async () => {
+  const ZIP = '120363000000000003@g.us';
+  let answer!: (groups: object) => void;
+  const { sockets } = fakeSockets([() => new Promise((resolve) => { answer = resolve; })]);
+  const { db } = await startDaemon({ BACKFILL_GROUP_JID: ZIP, SINGLE_ALBUM_NAME: '' });
+  try {
+    await expect.poll(() => sockets.length).toBe(1);
+    sockets[0]!.ev.emit('connection.update', { connection: 'open' });
+    const zip = new AdmZip();
+    zip.addFile('IMG-20240101-WA0001.jpg', Buffer.from('jpeg'));
+    vi.mocked(downloadMediaMessage).mockResolvedValueOnce(zip.toBuffer());
+    sockets[0]!.deliver({ 'messages.upsert': { type: 'append', messages: [
+      { key: { remoteJid: ZIP, id: 'ZIP' }, message: { documentMessage: { fileName: 'export.zip', mimetype: 'application/zip' } } },
+    ] } } as BaileysEventMap);
+    await expect.poll(() => vi.mocked(downloadMediaMessage).mock.calls.length).toBe(1);
+    expect(db.prepare('SELECT COUNT(*) AS n FROM outbox').get()).toEqual({ n: 0 });
+    answer(group(GROUP, 'Daycare'));
+    await expect.poll(() => db.prepare('SELECT album_name FROM outbox').pluck().all()).toEqual(['Daycare']);
+    await expect.poll(() => sockets[0]!.sendMessage.mock.calls.length).toBe(1);
+  } finally { db.close(); }
+});
+
+it('does not give normal photos the separately configured ZIP recovery exception', async () => {
+  let answer!: (groups: object) => void;
+  let expire!: () => void;
+  const { sockets } = fakeSockets([async () => group(GROUP, 'Daycare'), () => new Promise((resolve) => { answer = resolve; })]);
+  const { db, queued } = await startDaemon({ BACKFILL_GROUP_JID: GROUP });
+  try {
+    await expect.poll(() => sockets.length).toBe(1);
+    sockets[0]!.ev.emit('connection.update', { connection: 'open' });
+    sockets[0]!.deliver(photo('A'));
+    await expect.poll(queued).toEqual([`${GROUP}:A`]);
+    vi.mocked(downloadMediaMessage).mockImplementationOnce((async (m, _type, _options, ctx) => {
+      await new Promise<void>((resolve) => { expire = resolve; });
+      await ctx!.reuploadRequest(m);
+      return Buffer.from('photo');
+    }) as typeof downloadMediaMessage);
+    sockets[0]!.ev.emit('connection.update', { connection: 'close' });
+    await expect.poll(() => (pass(1_000), sockets.length)).toBe(2);
+    sockets[1]!.ev.emit('connection.update', { connection: 'open' });
+    sockets[1]!.deliver(photo('EXCLUDED'));
+    await expect.poll(() => typeof expire).toBe('function');
+    answer(group(GROUP, 'Private'));
+    await new Promise((resolve) => setImmediate(resolve));
+    expire();
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(sockets[1]!.updateMediaMessage).not.toHaveBeenCalled();
+    expect(queued()).toEqual([`${GROUP}:A`]);
+  } finally { db.close(); }
+});
+
+it('aborts a pending phone recovery when the replacement lookup excludes its group', async () => {
+  let answer!: (groups: object) => void;
+  let phone!: () => void;
+  let afterPhone = false;
+  let signal: AbortSignal | null | undefined;
+  const { sockets } = fakeSockets([async () => group(GROUP, 'Daycare'), () => new Promise((resolve) => { answer = resolve; })]);
+  const { db, queued } = await startDaemon();
+  try {
+    await expect.poll(() => sockets.length).toBe(1);
+    sockets[0]!.ev.emit('connection.update', { connection: 'open' });
+    sockets[0]!.deliver(photo('A'));
+    await expect.poll(queued).toEqual([`${GROUP}:A`]);
+    vi.mocked(downloadMediaMessage).mockImplementationOnce((async (m, _type, options, ctx) => {
+      signal = options.options?.signal;
+      await ctx!.reuploadRequest(m);
+      afterPhone = true;
+      return Buffer.from('photo');
+    }) as typeof downloadMediaMessage);
+    sockets[0]!.ev.emit('connection.update', { connection: 'close' });
+    await expect.poll(() => (pass(1_000), sockets.length)).toBe(2);
+    sockets[1]!.ev.emit('connection.update', { connection: 'open' });
+    sockets[1]!.updateMediaMessage.mockImplementation(() => new Promise((resolve) => { phone = () => resolve(photo('B')['messages.upsert'].messages[0]); }));
+    sockets[1]!.deliver(photo('B'));
+    await expect.poll(() => typeof phone).toBe('function');
+    answer(group(GROUP, 'Private'));
+    await expect.poll(() => signal?.aborted).toBe(true);
+    phone();
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(afterPhone).toBe(false);
+    expect(queued()).toEqual([`${GROUP}:A`]);
+  } finally { db.close(); }
+});
+
+it('checks elapsed recovery time after a socket wait before its timer callback can run', async () => {
+  const query = async () => group(GROUP, 'Daycare');
+  const { sockets } = fakeSockets([query, query]);
+  const { db, queued } = await startDaemon();
+  let clock: ReturnType<typeof vi.spyOn> | undefined;
+  try {
+    await expect.poll(() => sockets.length).toBe(1);
+    sockets[0]!.ev.emit('connection.update', { connection: 'open' });
+    sockets[0]!.deliver(photo('A'));
+    await expect.poll(queued).toEqual([`${GROUP}:A`]);
+    clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    vi.mocked(downloadMediaMessage).mockImplementationOnce((async (m, _type, _options, ctx) => {
+      await ctx!.reuploadRequest(m);
+      return Buffer.from('photo');
+    }) as typeof downloadMediaMessage);
+    sockets[0]!.ev.emit('connection.update', { connection: 'close' });
+    sockets[0]!.deliver(photo('B'));
+    await expect.poll(() => vi.mocked(downloadMediaMessage).mock.calls.length).toBe(2);
+    await expect.poll(() => (pass(1_000), sockets.length)).toBe(2);
+    clock.mockReturnValue(60_001);
+    sockets[1]!.ev.emit('connection.update', { connection: 'open' });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(sockets[1]!.updateMediaMessage).not.toHaveBeenCalled();
+    expect(queued()).toEqual([`${GROUP}:A`]);
+  } finally { clock?.mockRestore(); db.close(); }
+});
