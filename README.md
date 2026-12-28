@@ -212,8 +212,8 @@ that come from a chat export get no reactions.
 WhatsApp deletes media from its servers after some time. If a photo or video is already gone when
 its message arrives, for example after the bot was off for weeks, the bot asks the phone of its own
 WhatsApp account to upload it again. That phone must be online and still have the file. The bot
-waits up to a minute across recovery attempts, including waits for a connection and retry delays,
-then logs an error and goes on with the next message. A timed-out request is cancelled;
+keeps one minute for recovery, including phone requests, connection waits, retry delays and further
+media downloads, then logs an error and goes on with the next message. A timed-out request is cancelled;
 reconnecting later does not send it again. If a newer group lookup excludes the group while a
 download is pending, the bot stops recovery and discards those bytes before queueing an upload.
 

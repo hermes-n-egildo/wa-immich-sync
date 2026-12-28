@@ -91,3 +91,84 @@ it('shares one recovery deadline across disconnects and stops retrying when it e
     vi.useRealTimers();
   }
 });
+
+it.each(['backoff', 'cdn'])('keeps the recovery timer active during %s', async (stage) => {
+  vi.useFakeTimers();
+  try {
+    let cdnAborted = false;
+    const fetched = vi.fn(async (_url: unknown, options?: RequestInit) => {
+      if (fetched.mock.calls.length === 1) return new Response(null, { status: 410 });
+      return new Promise<Response>((_, reject) => {
+        options?.signal?.addEventListener('abort', () => {
+          cdnAborted = true;
+          reject(options.signal!.reason);
+        }, { once: true });
+      });
+    });
+    vi.stubGlobal('fetch', fetched);
+    const sock = { updateMediaMessage: vi.fn(async (m: WAMessage) => {
+      if (stage === 'backoff') {
+        await new Promise((resolve) => setTimeout(resolve, 59_500));
+        throw new Error('Connection Closed');
+      }
+      m.message!.imageMessage!.directPath = '/new';
+      return m;
+    }) };
+    const message = { key: { id: 'M1', remoteJid: 'g@g.us' }, message: {
+      imageMessage: { mediaKey, directPath: '/old', url: 'https://mmg.whatsapp.net/old' },
+    } } as WAMessage;
+    let settled = false;
+    const done = extractMedia(sock, message, config, 'Fam').then(
+      () => { settled = true; return undefined; },
+      (err: Error) => { settled = true; return err; },
+    );
+    // Flush the real downloader's synthetic fetch work before advancing the budget.
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(61_000);
+    const settledAtDeadline = settled;
+    if (!settled) {
+      // Unblock the old implementation so a red run leaves no hung test work.
+      await vi.advanceTimersByTimeAsync(300_000);
+    }
+    expect(settledAtDeadline).toBe(true);
+    expect((await done)?.message).toContain('media has expired');
+    expect(fetched).toHaveBeenCalledTimes(stage === 'backoff' ? 1 : 2);
+    if (stage === 'cdn') expect(cdnAborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { vi.useRealTimers(); }
+});
+
+it('cancels a retry delay that does not implement cancellation itself', async () => {
+  vi.useFakeTimers();
+  try {
+    const sleep = vi.fn(() => new Promise<void>(() => {}));
+    const updateMediaMessage = vi.fn(async () => { throw new Error('Connection Closed'); });
+    const done = extractMedia({ updateMediaMessage }, {
+      key: { id: 'M1', remoteJid: 'g@g.us' }, message: { imageMessage: {} },
+    } as WAMessage, config, 'Fam', {
+      reuploadTimeoutMs: 20,
+      retry: { sleep },
+      download: (async (m, _type, _options, ctx) => {
+        await ctx!.reuploadRequest(m);
+        return Buffer.from('photo');
+      }) as typeof import('@whiskeysockets/baileys').downloadMediaMessage,
+    }).catch((err: Error) => err);
+    await vi.advanceTimersByTimeAsync(20);
+    expect((await done as Error).message).toContain('media has expired');
+    expect(sleep).toHaveBeenCalledOnce();
+    expect(updateMediaMessage).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { vi.useRealTimers(); }
+});
+
+it('removes the recovery deadline after a successful real-library download', async () => {
+  vi.useFakeTimers();
+  try {
+    const { extract } = setup(async (m) => {
+      m.message!.imageMessage!.directPath = '/new';
+      return m;
+    });
+    expect((await extract())?.buffer.toString()).toBe('photo');
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { vi.useRealTimers(); }
+});

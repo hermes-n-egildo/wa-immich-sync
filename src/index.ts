@@ -306,7 +306,6 @@ async function main(): Promise<void> {
     onMessage: async (sock, m) => {
       noteWaActivity();
       const jid = m.key?.remoteJid ?? '';
-      await waitForGroups(jid);
 
       // Zip archives dropped in the dedicated backfill group are imported, not
       // treated as normal media. Exact jid only: a group's subject is chosen by
@@ -322,6 +321,7 @@ async function main(): Promise<void> {
         if (handled) return;
       }
 
+      await waitForGroups(jid);
       noteAnchor(m);
       try {
         const outcome = await ingest.ingest(requests, m);
@@ -332,9 +332,9 @@ async function main(): Promise<void> {
     },
     onHistory: config.backfill
       ? async (sock, messages) => {
-          await waitForGroups();
           const batchTally: Record<string, number> = {};
           for (const m of messages) {
+            await waitForGroups(m.key?.remoteJid ?? '');
             noteAnchor(m);
             try {
               const o = await ingest.ingest(requests, m);

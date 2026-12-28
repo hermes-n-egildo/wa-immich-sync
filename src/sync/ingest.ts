@@ -85,7 +85,7 @@ export function createIngest(deps: IngestDeps) {
     return deps.dedup.has(messageId) || deps.outbox.has(messageId);
   }
 
-  async function ingest(sock: IngestSock, m: WAMessage): Promise<IngestOutcome> {
+  async function ingestOne(sock: IngestSock, m: WAMessage): Promise<IngestOutcome> {
     const jid = m.key?.remoteJid ?? '';
     let group = whitelist.get(jid);
     if (!group) return 'skipped-not-whitelisted';
@@ -209,6 +209,21 @@ export function createIngest(deps: IngestDeps) {
     }
 
     return 'queued';
+  }
+
+  // Duplicate deliveries share a deterministic staged path. Hold this lock through
+  // download, commit and cleanup so an abandoned attempt cannot unlink a later row.
+  const pending = new Map<string, Promise<IngestOutcome>>();
+  function ingest(sock: IngestSock, m: WAMessage): Promise<IngestOutcome> {
+    const { remoteJid, id } = m.key ?? {};
+    if (!remoteJid || !id) return ingestOne(sock, m);
+    const key = `${remoteJid}:${id}`;
+    const previous = pending.get(key) ?? Promise.resolve();
+    const operation = previous.catch(() => {}).then(() => ingestOne(sock, m));
+    pending.set(key, operation);
+    return operation.finally(() => {
+      if (pending.get(key) === operation) pending.delete(key);
+    });
   }
 
   return { ingest, setGroups };

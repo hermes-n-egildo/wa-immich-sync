@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import AdmZip from 'adm-zip';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { downloadMediaMessage, type BaileysEventMap } from '@whiskeysockets/baileys';
 import { openDb } from '../src/sync/db.ts';
@@ -31,16 +32,17 @@ function fakeSockets(groups: (() => Promise<object>)[]) {
     ev: EventEmitter;
     deliver: (events: Partial<BaileysEventMap>) => void;
     updateMediaMessage: ReturnType<typeof vi.fn>;
+    sendMessage: ReturnType<typeof vi.fn>;
   }[] = [];
   const groupFetchAllParticipating = vi.fn(async () => groups.shift()!());
   makeWASocket.mockImplementation(() => {
-    const entry = { deliver: () => {}, updateMediaMessage: vi.fn() } as unknown as (typeof sockets)[number];
+    const entry = { deliver: () => {}, updateMediaMessage: vi.fn(), sendMessage: vi.fn(async () => undefined) } as unknown as (typeof sockets)[number];
     const process = (handler: typeof entry.deliver) => void (entry.deliver = handler);
     entry.ev = Object.assign(new EventEmitter(), { flush: () => {}, process });
     sockets.push(entry);
     const ws = Object.assign(new EventEmitter(), { isOpen: true });
     entry.ev.on('connection.update', ({ connection }) => (ws.isOpen = connection !== 'close'));
-    return { ev: entry.ev, ws, end: () => {}, groupFetchAllParticipating, updateMediaMessage: entry.updateMediaMessage };
+    return { ev: entry.ev, ws, end: () => {}, groupFetchAllParticipating, updateMediaMessage: entry.updateMediaMessage, sendMessage: entry.sendMessage, fetchMessageHistory: vi.fn(async () => undefined) };
   });
   return { sockets, groupFetchAllParticipating };
 }
@@ -70,7 +72,7 @@ afterEach(() => {
 });
 
 /** Start the daemon and return a database connection to look at its queue. */
-async function startDaemon() {
+async function startDaemon(overrides: Record<string, string> = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'startup-'));
   directories.push(dir);
   const env = {
@@ -83,6 +85,7 @@ async function startDaemon() {
     OUTBOX_DIR: join(dir, 'outbox'),
     HEALTH_FILE: join(dir, 'health.json'),
     LOG_LEVEL: 'silent',
+    ...overrides,
   };
   for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
   await import('../src/index.ts');
@@ -328,4 +331,59 @@ it.each([true, false])('does not recover or capture media after its group is exc
   } finally {
     db.close();
   }
+});
+
+it('rechecks group readiness for each history photo after a mid-batch reconnect', async () => {
+  const JOINED = '120363000000000001@g.us';
+  let answer!: (groups: object) => void;
+  let finish!: () => void;
+  const { sockets } = fakeSockets([
+    async () => group(GROUP, 'Daycare'),
+    () => new Promise((resolve) => { answer = resolve; }),
+  ]);
+  const { db, queued } = await startDaemon({ BACKFILL: 'true' });
+  try {
+    await expect.poll(() => sockets.length).toBe(1);
+    sockets[0]!.ev.emit('connection.update', { connection: 'open' });
+    vi.mocked(downloadMediaMessage).mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve(Buffer.from('photo'));
+    }));
+    sockets[0]!.deliver({ 'messaging-history.set': { messages: [
+      ...photo('A')['messages.upsert'].messages,
+      ...photo('B', JOINED)['messages.upsert'].messages,
+    ] } } as BaileysEventMap);
+    await expect.poll(() => typeof finish).toBe('function');
+    sockets[0]!.ev.emit('connection.update', { connection: 'close' });
+    await expect.poll(() => (pass(1_000), sockets.length)).toBe(2);
+    sockets[1]!.ev.emit('connection.update', { connection: 'open' });
+    finish();
+    await expect.poll(queued).toEqual([`${GROUP}:A`]);
+    answer({ ...group(GROUP, 'Daycare'), ...group(JOINED, 'Daycare') });
+    await expect.poll(queued).toEqual([`${GROUP}:A`, `${JOINED}:B`]);
+  } finally { db.close(); }
+});
+
+it('imports an exact-JID backfill ZIP and following cached photo while name lookup is pending', async () => {
+  const ZIP = '120363000000000003@g.us';
+  const { sockets } = fakeSockets([async () => group(GROUP, 'Daycare'), () => new Promise(() => {})]);
+  const { db, queued } = await startDaemon({ BACKFILL_GROUP_JID: ZIP });
+  try {
+    await expect.poll(() => sockets.length).toBe(1);
+    sockets[0]!.ev.emit('connection.update', { connection: 'open' });
+    sockets[0]!.deliver(photo('A'));
+    await expect.poll(queued).toEqual([`${GROUP}:A`]);
+    sockets[0]!.ev.emit('connection.update', { connection: 'close' });
+    await expect.poll(() => (pass(1_000), sockets.length)).toBe(2);
+    sockets[1]!.ev.emit('connection.update', { connection: 'open' });
+    const zip = new AdmZip();
+    zip.addFile('IMG-20240101-WA0001.jpg', Buffer.from('jpeg'));
+    vi.mocked(downloadMediaMessage).mockResolvedValueOnce(zip.toBuffer());
+    sockets[1]!.deliver({ 'messages.upsert': { type: 'append', messages: [
+      { key: { remoteJid: ZIP, id: 'ZIP' }, message: { documentMessage: { fileName: 'export.zip', mimetype: 'application/zip' } } },
+      ...photo('B')['messages.upsert'].messages,
+    ] } } as BaileysEventMap);
+    await expect.poll(queued).toContain(`${GROUP}:B`);
+    expect(queued()).toHaveLength(3);
+    expect(sockets[1]!.sendMessage).toHaveBeenCalledOnce();
+  } finally { db.close(); }
 });

@@ -1,4 +1,5 @@
 import { downloadMediaMessage, type WAMessage } from '@whiskeysockets/baileys';
+import { withRetry, type RetryOpts } from '../util/retry.ts';
 
 /** The deadline covers waiting for a connection as well as the phone's answer. */
 export interface MediaRequester {
@@ -9,8 +10,10 @@ export interface DownloadDeps {
   /** Injectable downloader for tests. */
   download?: typeof downloadMediaMessage;
   logger?: { info?: (...args: unknown[]) => void };
-  /** How long the phone may take to upload expired media again. */
+  /** Total recovery budget after first asking for expired media. */
   reuploadTimeoutMs?: number;
+  /** Omitted for single-attempt ZIP downloads; normal media supplies retry options. */
+  retry?: RetryOpts;
 }
 
 const REUPLOAD_TIMEOUT_MS = 60_000;
@@ -18,45 +21,77 @@ const REUPLOAD_TIMEOUT_MS = 60_000;
 /** Recovery has exhausted its per-message budget, including reconnects. */
 export class MediaReuploadTimeoutError extends Error {}
 
+/** Stop waiting and detach the abort listener even if a dependency ignores cancellation. */
+function cancellable<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const clean = () => signal.removeEventListener('abort', abort);
+    const abort = () => { clean(); reject(signal.reason); };
+    signal.addEventListener('abort', abort, { once: true });
+    void Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return work();
+    }).then((value) => { clean(); resolve(value); }, (err) => { clean(); reject(err); });
+  });
+}
+
 /**
- * Returns a download of a message's media that can be called again to retry it.
- * WhatsApp deletes media after some time; the linked account's phone is then asked to
- * upload it again. Baileys itself waits for the answer until the connection closes,
- * which would hold up the messages after this one for as long as the phone is off.
- * So there is a limit, after which it is not asked again. If the request itself fails,
- * for example because the connection was lost, the next try asks again.
+ * Keep one recovery budget across the phone wait, retry delays and CDN reads.
+ * No timer runs for an ordinary download until WhatsApp reports expired media.
+ * The signal also cancels the real downloader's fetch/body read at the deadline.
  */
 export function mediaDownload(
   sock: MediaRequester,
   message: WAMessage,
-  { download = downloadMediaMessage, logger, reuploadTimeoutMs = REUPLOAD_TIMEOUT_MS }: DownloadDeps = {},
+  { download = downloadMediaMessage, logger, reuploadTimeoutMs = REUPLOAD_TIMEOUT_MS, retry }: DownloadDeps = {},
 ): () => Promise<Buffer> {
-  let gaveUp = false;
-  // Keep the original monotonic deadline when a disconnect starts another try.
   let deadline: number | undefined;
+  let gaveUp = false;
   const expiredError = () => new MediaReuploadTimeoutError('media has expired, and the phone did not upload it again in time');
-  const reuploadRequest = async (expired: WAMessage): Promise<WAMessage> => {
-    deadline ??= performance.now() + reuploadTimeoutMs;
-    const remainingMs = deadline - performance.now();
-    if (gaveUp || remainingMs <= 0) {
-      gaveUp = true;
-      throw expiredError();
-    }
-    let timer: NodeJS.Timeout | undefined;
-    const controller = new AbortController();
-    const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        gaveUp = true;
-        const error = expiredError();
-        controller.abort(error);
-        reject(error);
-      }, remainingMs);
-    });
-    const request = Promise.resolve().then(() => sock.updateMediaMessage(expired, controller.signal));
-    return Promise.race([request, timeout]).finally(() => clearTimeout(timer));
-  };
-  // Baileys needs a logger here, or it fails before asking. What it logs is replaced,
-  // because it includes the sender's number.
   const info = (): void => logger?.info?.({ rawId: message.key.id }, 'media has expired; asking the phone to upload it again');
-  return () => download(message, 'buffer', {}, { reuploadRequest, logger: { info } } as never) as Promise<Buffer>;
+
+  return async () => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer: NodeJS.Timeout | undefined;
+    const armDeadline = () => {
+      deadline ??= performance.now() + reuploadTimeoutMs;
+      const remainingMs = deadline - performance.now();
+      if (gaveUp || remainingMs <= 0) {
+        gaveUp = true;
+        throw expiredError();
+      }
+      if (!timer) timer = setTimeout(() => {
+        gaveUp = true;
+        controller.abort(expiredError());
+      }, remainingMs);
+    };
+    const reuploadRequest = (expired: WAMessage): Promise<WAMessage> => {
+      armDeadline();
+      return cancellable(signal, () => sock.updateMediaMessage(expired, signal));
+    };
+    const sleep = async (ms: number): Promise<void> => {
+      let sleepTimer: NodeJS.Timeout | undefined;
+      try {
+        await cancellable(signal, () => retry?.sleep ? retry.sleep(ms) : new Promise<void>((resolve) => {
+          sleepTimer = setTimeout(resolve, ms);
+        }));
+      } finally { clearTimeout(sleepTimer); }
+    };
+    try {
+      // Calling this task again after a transient error retains the first deadline too.
+      if (deadline !== undefined) armDeadline();
+      return await withRetry(() => cancellable(signal, () => download(
+        message, 'buffer', { options: { signal } }, { reuploadRequest, logger: { info } } as never,
+      ) as Promise<Buffer>), {
+        retries: 0,
+        ...retry,
+        sleep,
+        shouldRetry: (err) => !signal.aborted && !(err instanceof MediaReuploadTimeoutError) && (retry?.shouldRetry?.(err) ?? true),
+      });
+    } finally {
+      clearTimeout(timer);
+      controller.abort();
+    }
+  };
 }

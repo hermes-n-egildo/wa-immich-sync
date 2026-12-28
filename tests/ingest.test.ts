@@ -14,6 +14,10 @@ vi.mock('../src/sync/staging.ts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/sync/staging.ts')>();
   return { ...actual, stageFile: vi.fn(actual.stageFile) };
 });
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...actual, rm: vi.fn(actual.rm) };
+});
 
 const GROUP = { jid: 'g@g.us', name: 'Daycare' };
 
@@ -334,4 +338,56 @@ describe('whitelist changes during capture', () => {
       expect(trackReaction).not.toHaveBeenCalled();
     } finally { db.close(); }
   });
+});
+
+it('serializes duplicate cleanup and staging while unrelated messages can still queue', async () => {
+  const { ing, sock, extract, outbox, db } = setup();
+  const fs = await import('node:fs/promises');
+  const actualFs = await vi.importActual<typeof fs>('node:fs/promises');
+  const staging = await import('../src/sync/staging.ts');
+  const actualStaging = await vi.importActual<typeof staging>('../src/sync/staging.ts');
+  let cleanupStarted = false;
+  let release!: () => void;
+  vi.mocked(fs.rm).mockImplementationOnce(async (...args) => {
+    cleanupStarted = true;
+    await new Promise<void>((resolve) => { release = resolve; });
+    await actualFs.rm(...args);
+  });
+  vi.mocked(staging.stageFile).mockImplementationOnce(async (...args) => {
+    const path = await actualStaging.stageFile(...args);
+    ing.setGroups([]);
+    return path;
+  });
+  const first = ing.ingest(sock, msg());
+  let duplicate: ReturnType<typeof ing.ingest> | undefined;
+  try {
+    await expect.poll(() => cleanupStarted).toBe(true);
+    ing.setGroups([GROUP]);
+    extract.mockResolvedValueOnce(item('C'));
+    expect(await ing.ingest(sock, msg('C'))).toBe('queued');
+    duplicate = ing.ingest(sock, msg());
+    await new Promise((resolve) => setImmediate(resolve));
+    // The duplicate must not start writing the path that cleanup still owns.
+    expect(extract).toHaveBeenCalledTimes(2);
+    release();
+    expect(await first).toBe('skipped-not-whitelisted');
+    expect(await duplicate).toBe('queued');
+    const row = outbox.due(Date.now(), 10).find((r) => r.messageId === 'g@g.us:A1')!;
+    expect(readFileSync(row.filePath).toString()).toBe('photo-bytes');
+  } finally {
+    release?.();
+    await Promise.allSettled([first, ...(duplicate ? [duplicate] : [])]);
+    db.close();
+  }
+});
+
+it('releases the per-message capture lock after an extractor failure', async () => {
+  const { ing, sock, extract, db } = setup();
+  try {
+    extract.mockRejectedValueOnce(new Error('Connection Closed'));
+    const first = ing.ingest(sock, msg());
+    const next = ing.ingest(sock, msg());
+    await expect(first).rejects.toThrow('Connection Closed');
+    expect(await next).toBe('queued');
+  } finally { db.close(); }
 });
