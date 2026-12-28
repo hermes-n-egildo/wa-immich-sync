@@ -20,6 +20,7 @@ const KEYS = [
   'MEDIA_TYPES',
   'BACKFILL',
   'SYNC_REACTION_EMOJI',
+  'STORED_REACTION_EMOJI',
 ];
 let saved: Record<string, string | undefined>;
 
@@ -48,6 +49,7 @@ describe('loadConfig', () => {
     expect(c.albumMode).toBe('per-group');
     expect(c.backfillGroupJid).toBeUndefined();
     expect(c.reactionEmoji).toBeUndefined();
+    expect(c.storedReactionEmoji).toBeUndefined();
   });
 
   it('reads SYNC_REACTION_EMOJI, treating empty as off', () => {
@@ -57,6 +59,15 @@ describe('loadConfig', () => {
 
     process.env.SYNC_REACTION_EMOJI = '   ';
     expect(loadConfig().reactionEmoji).toBeUndefined();
+  });
+
+  it('reads STORED_REACTION_EMOJI, treating empty as off', () => {
+    process.env.WHITELIST_GROUPS = 'X';
+    process.env.STORED_REACTION_EMOJI = '✅';
+    expect(loadConfig().storedReactionEmoji).toBe('✅');
+
+    process.env.STORED_REACTION_EMOJI = '   ';
+    expect(loadConfig().storedReactionEmoji).toBeUndefined();
   });
 
   it('throws when WHITELIST_GROUPS is empty', () => {

@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -7,6 +7,7 @@ import { openDb } from '../src/sync/db.ts';
 import { DedupStore } from '../src/sync/dedupStore.ts';
 import { OutboxStore } from '../src/sync/outboxStore.ts';
 import { createIngest } from '../src/sync/ingest.ts';
+import { ReactionStore } from '../src/sync/reactions.ts';
 import type { AppConfig, MediaItem } from '../src/types.ts';
 
 vi.mock('../src/sync/staging.ts', async (importOriginal) => {
@@ -61,6 +62,7 @@ function setup(opts: SetupOpts | Partial<AppConfig> = {}) {
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
   const sock = { sendMessage: vi.fn(async () => undefined), updateMediaMessage: vi.fn() };
   const extract = vi.fn(async () => item());
+  const trackReaction = vi.fn();
 
   const ing = createIngest({
     config: { ...config, ...o.config },
@@ -71,9 +73,10 @@ function setup(opts: SetupOpts | Partial<AppConfig> = {}) {
     extract: extract as never,
     stageRetries: o.stageRetries,
     onCaptureFailed: o.onCaptureFailed,
+    trackReaction,
   });
   ing.setGroups([GROUP]);
-  return { ing, outbox, dedup, dir, logger, sock, extract };
+  return { ing, db, outbox, dedup, dir, logger, sock, extract, trackReaction };
 }
 
 describe('ingest', () => {
@@ -181,24 +184,32 @@ describe('ingest', () => {
     expect(outbox.due(Date.now(), 10)[0]!.albumName).toBe('WhatsApp');
   });
 
-  it('reacts with the configured emoji once the media is safely captured', async () => {
-    const { ing, sock } = setup({ reactionEmoji: 'X' });
-    await ing.ingest(sock as never, msg());
-    expect(sock.sendMessage).toHaveBeenCalledWith('g@g.us', {
-      react: { text: 'X', key: { remoteJid: 'g@g.us', id: 'A1' } },
-    });
-  });
-
-  it('does not react when no reactionEmoji is configured', async () => {
-    const { ing, sock } = setup();
-    await ing.ingest(sock as never, msg());
-    expect(sock.sendMessage).not.toHaveBeenCalled();
-  });
-
-  it('still reports queued when the reaction fails', async () => {
-    const { ing, sock } = setup({ reactionEmoji: 'X' });
-    sock.sendMessage.mockRejectedValueOnce(new Error('rate limited'));
+  it('hands a queued message over for its reaction', async () => {
+    const { ing, sock, trackReaction } = setup();
     expect(await ing.ingest(sock as never, msg())).toBe('queued');
+    expect(trackReaction).toHaveBeenCalledExactlyOnceWith('g@g.us:A1', { remoteJid: 'g@g.us', id: 'A1' });
+  });
+
+  it('still queues the media when the reaction cannot be recorded', async () => {
+    const { ing, db, outbox, sock, trackReaction } = setup();
+    const reactions = new ReactionStore(db, { captured: '⏳' });
+    let error: unknown;
+    // A really full database: SQLite then rolls back the open transaction, not
+    // just the failed statement.
+    trackReaction.mockImplementation((id: string, key: object) => {
+      db.pragma(`max_page_count = ${db.pragma('page_count', { simple: true })}`);
+      try {
+        reactions.add(id, { ...key, participant: 'x'.repeat(1_000_000) }, 1);
+      } catch (err) {
+        error = err;
+        throw err;
+      }
+    });
+    expect(await ing.ingest(sock as never, msg())).toBe('queued');
+    expect(error).toMatchObject({ code: 'SQLITE_FULL' });
+    const row = outbox.due(Date.now(), 10)[0]!;
+    expect(row.messageId).toBe('g@g.us:A1');
+    expect(existsSync(row.filePath)).toBe(true);
   });
 
   it('reports error and queues nothing when staging fails', async () => {

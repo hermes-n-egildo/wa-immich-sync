@@ -158,6 +158,10 @@ function isUsable(type: keyof SignalDataTypeMap, key: unknown): boolean {
     const { public: pub, private: priv } = key as Partial<KeyPair>;
     return pub?.length === 32 && priv?.length === 32;
   }
+  // Baileys also writes libsignal's JSON session records. Its public key-store
+  // types describe only native bytes; rejecting the JSON rows makes a freshly
+  // established session disappear on its very next read.
+  if (type === 'session' && typeof key === 'object' && key !== null && '_sessions' in key) return true;
   return !['session', 'sender-key', 'identity-key'].includes(type) || key instanceof Uint8Array;
 }
 

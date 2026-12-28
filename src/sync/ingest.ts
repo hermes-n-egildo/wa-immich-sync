@@ -1,5 +1,5 @@
 import { rm } from 'node:fs/promises';
-import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
+import type { WAMessage, WAMessageKey, WASocket } from '@whiskeysockets/baileys';
 import type { AppConfig, GroupConfig } from '../types.ts';
 import { withRetry } from '../util/retry.ts';
 import { extractMedia, type ExtractDeps } from '../wa/mediaExtractor.ts';
@@ -38,6 +38,12 @@ export interface IngestDeps {
    * callback so ingest keeps knowing nothing about WhatsApp alerting.
    */
   onCaptureFailed?: (info: { messageId: string; groupJid: string; error: string }) => void;
+  /**
+   * Remember a queued message so its progress can be shown as a reaction. Runs
+   * after the media row is committed: sharing its transaction would let a full
+   * disk (SQLITE_FULL rolls everything back) lose the media over a reaction.
+   */
+  trackReaction?: (messageId: string, key: WAMessageKey) => void;
 }
 
 export type IngestOutcome =
@@ -47,7 +53,7 @@ export type IngestOutcome =
   | 'queued'
   | 'error';
 
-type IngestSock = Pick<WASocket, 'updateMediaMessage' | 'sendMessage'>;
+type IngestSock = Pick<WASocket, 'updateMediaMessage'>;
 
 /**
  * Capture a WhatsApp message: whitelist, dedup, extract, write bytes to disk,
@@ -181,18 +187,13 @@ export function createIngest(deps: IngestDeps) {
       return 'error';
     }
 
-    // Mark the message in WhatsApp. This now means "captured safely", not
-    // "already in Immich" — drain runs later and holds no socket. A failed
-    // reaction must not change the outcome: the media is already durable.
-    if (deps.config.reactionEmoji && m.key) {
-      try {
-        await sock.sendMessage(jid, { react: { text: deps.config.reactionEmoji, key: m.key } });
-      } catch (err) {
-        deps.logger.warn(
-          { messageId: item.messageId, err: (err as Error).message },
-          'reaction failed',
-        );
-      }
+    try {
+      deps.trackReaction?.(item.messageId, m.key);
+    } catch (err) {
+      deps.logger.warn(
+        { messageId: item.messageId, err: err instanceof Error ? err.message : String(err) },
+        'could not record the pending reaction',
+      );
     }
 
     return 'queued';

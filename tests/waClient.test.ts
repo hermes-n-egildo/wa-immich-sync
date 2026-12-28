@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import pino from 'pino';
 import makeWASocket from '@whiskeysockets/baileys';
 import { startWaClient } from '../src/wa/client.ts';
+import { openLogin } from '../src/wa/login.ts';
 
 /**
  * startWaClient's only previous test constructed a WaClientOptions object
@@ -85,6 +86,65 @@ describe('startWaClient history filter', () => {
     expect(accepts({ syncType: 2 })).toBe(full);
     expect(accepts({ syncType: 3 })).toBe(true);
   });
+});
+
+describe('startWaClient sending', () => {
+  it('lets the app update a message before it leaves, and always looks up the current members', async () => {
+    const options = { authDir: '/tmp/does-not-matter', syncFullHistory: false, logger, onMessage: () => {} };
+    const message = { conversation: 'hi' };
+    await startWaClient(options);
+    expect(sockFactory.mock.calls[0]![0].patchMessageBeforeSending!(message, [])).toBe(message);
+    // A cached list could still hold someone who has left, and send them the group key.
+    expect(sockFactory.mock.calls[0]![0].cachedGroupMetadata).toBeUndefined();
+
+    await startWaClient({ ...options, updateOutgoing: (m) => ({ ...m, conversation: 'new' }) });
+    expect(sockFactory.mock.calls[1]![0].patchMessageBeforeSending!(message, [])).toEqual({ conversation: 'new' });
+  });
+});
+
+it('ends the connection and tells the app when the login data fails', async () => {
+  const onLoginFailure = vi.fn();
+  vi.mocked(openLogin).mockClear();
+  await startWaClient({ authDir: '/tmp/does-not-matter', syncFullHistory: false, logger, onMessage: () => {}, onLoginFailure });
+  expect(onLoginFailure).not.toHaveBeenCalled();
+  vi.mocked(openLogin).mock.calls[0]![2]();
+  await Promise.resolve();
+  expect(onLoginFailure).toHaveBeenCalledOnce();
+  expect(sockAt(0).end).toHaveBeenCalledOnce();
+});
+
+it('reports once that it caught up, when no offline message has arrived for a while', async () => {
+  vi.useFakeTimers();
+  const onCaughtUp = vi.fn();
+  const start = async () => {
+    await startWaClient({ authDir: '/tmp/does-not-matter', syncFullHistory: false, logger, onMessage: () => {}, onCaughtUp });
+    const { value } = sockFactory.mock.results.at(-1)! as { value: FakeSock & { ev: { process: ReturnType<typeof vi.fn> } } };
+    const deliver = value.ev.process.mock.calls[0]![0] as (events: object) => void;
+    return { sock: value, message: (type: string) => deliver({ 'messages.upsert': { type, messages: [] } }) };
+  };
+  const { sock, message } = await start();
+  open(sock);
+  message('append');
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(onCaughtUp).not.toHaveBeenCalled();
+
+  sock.ev.emit('connection.update', { receivedPendingNotifications: true });
+  await vi.advanceTimersByTimeAsync(4_000);
+  message('append');
+  await vi.advanceTimersByTimeAsync(4_000);
+  expect(onCaughtUp).not.toHaveBeenCalled();
+  message('notify'); // a live one: a busy chat must not put it off
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(onCaughtUp).toHaveBeenCalledExactlyOnceWith(sock);
+  message('append');
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(onCaughtUp).toHaveBeenCalledOnce();
+
+  const next = await start();
+  next.sock.ev.emit('connection.update', { receivedPendingNotifications: true });
+  close(next.sock, 401);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(onCaughtUp).toHaveBeenCalledOnce();
 });
 
 describe('startWaClient reconnect scheduling', () => {

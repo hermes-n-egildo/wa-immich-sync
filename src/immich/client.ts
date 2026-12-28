@@ -123,7 +123,7 @@ export class ImmichClient {
     return album.id;
   }
 
-  /** Add an asset to an album (idempotent on Immich's side). */
+  /** Add an asset to an album. Succeeds if it is already there. */
   async addToAlbum(albumId: string, assetId: string): Promise<void> {
     const res = await this.fetch(`${this.baseUrl}/api/albums/${albumId}/assets`, {
       method: 'PUT',
@@ -132,6 +132,12 @@ export class ImmichClient {
     });
     if (!res.ok) {
       throw new Error(`Immich add-to-album failed (${res.status}): ${await safeText(res)}`);
+    }
+    // Immich also answers 200 when it refuses the asset; the reason is per asset.
+    const results = (await res.json()) as { id?: string; success?: boolean; error?: string }[];
+    const result = Array.isArray(results) ? results.find((r) => r.id === assetId) : undefined;
+    if (!result?.success && result?.error !== 'duplicate') {
+      throw new Error(`Immich did not add the asset to the album: ${result?.error ?? 'no result for it'}`);
     }
   }
 }

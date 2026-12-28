@@ -26,7 +26,9 @@ function fakeSockets(groups: (() => Promise<object>)[]) {
     const process = (handler: typeof entry.deliver) => void (entry.deliver = handler);
     entry.ev = Object.assign(new EventEmitter(), { flush: () => {}, process });
     sockets.push(entry);
-    return { ev: entry.ev, ws: new EventEmitter(), end: () => {}, groupFetchAllParticipating };
+    const ws = Object.assign(new EventEmitter(), { isOpen: true });
+    entry.ev.on('connection.update', ({ connection }) => (ws.isOpen = connection !== 'close'));
+    return { ev: entry.ev, ws, end: () => {}, groupFetchAllParticipating };
   });
   return { sockets, groupFetchAllParticipating };
 }

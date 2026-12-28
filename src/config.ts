@@ -46,6 +46,7 @@ const appConfigSchema = z.object({
     .regex(/^\d+(-\d+)?@g\.us$/, 'BACKFILL_GROUP_JID must be an exact group jid (...@g.us), not a name')
     .optional(),
   reactionEmoji: z.string().min(1).optional(),
+  storedReactionEmoji: z.string().min(1).optional(),
 });
 
 /** Load and validate sync settings from environment variables (see .env.example). */
@@ -59,6 +60,7 @@ export function loadConfig(): AppConfig {
     singleAlbumName: process.env.SINGLE_ALBUM_NAME?.trim() || undefined,
     backfillGroupJid: process.env.BACKFILL_GROUP_JID?.trim() || undefined,
     reactionEmoji: process.env.SYNC_REACTION_EMOJI?.trim() || undefined,
+    storedReactionEmoji: process.env.STORED_REACTION_EMOJI?.trim() || undefined,
   });
 }
 

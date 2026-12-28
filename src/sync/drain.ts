@@ -39,6 +39,8 @@ export interface DrainDeps {
    * one tick can empty the entire outbox. Defaults to 5.
    */
   maxDropsPerTick?: number;
+  /** Called after each message is recorded as synced. Must not throw. */
+  onSynced?: (messageId: string) => void;
 }
 
 export interface DrainTally {
@@ -224,6 +226,7 @@ export function startDrain(deps: DrainDeps) {
         // Record and dequeue atomically, then drop the staged bytes. A crash
         // before the unlink leaves an orphan, which the startup sweep clears.
         deps.outbox.markSyncedAndRemove(row, uploaded.assetId, uploaded.status);
+        deps.onSynced?.(row.messageId);
 
         // The row is already synced at this point — a failed unlink (EACCES,
         // EPERM, EBUSY, EROFS, EIO; `force: true` only swallows ENOENT) must
