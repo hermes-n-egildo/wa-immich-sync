@@ -1,4 +1,5 @@
 import { statSync } from 'node:fs';
+import { loadRoutingConfig } from '../src/routing.ts';
 import { getDedupDb, getOutboxDir, loadConfig, outboxGuards } from '../src/config.ts';
 import { logger } from '../src/logger.ts';
 import { openDb } from '../src/sync/db.ts';
@@ -24,9 +25,10 @@ import { warnIfExposed } from '../src/util/access.ts';
  *   npx tsx scripts/import-export.ts <folder> [--album "Album Name"]
  */
 
-function pickAlbumName(): string {
+function pickAlbumName(routedAlbum?: string): string {
   const flag = process.argv.indexOf('--album');
   if (flag !== -1 && process.argv[flag + 1]) return process.argv[flag + 1];
+  if (routedAlbum !== undefined) return routedAlbum;
   const config = loadConfig();
   if (config.albumMode === 'single') return config.singleAlbumName ?? 'WhatsApp';
   if (config.albumMode === 'none') return '';
@@ -44,14 +46,19 @@ async function main(): Promise<void> {
   }
   statSync(folder); // throws if missing
 
-  const albumName = pickAlbumName();
+  const routing = loadRoutingConfig();
+  const flag = process.argv.indexOf('--target');
+  const targetId = flag >= 0 ? process.argv[flag + 1] : routing?.targets.size === 1 ? [...routing.targets.keys()][0] : undefined;
+  if (routing && (!targetId || !routing.targets.has(targetId))) throw new Error('Import requires --target with a configured account ID');
+  if (!routing && targetId && targetId !== 'default') throw new Error('Unknown import target');
+  const albumName = pickAlbumName(routing ? 'WhatsApp Import' : undefined);
   const outboxDir = getOutboxDir();
   // Same overlap guard the daemon enforces at startup (src/index.ts) — reused
   // from config.ts so this script and the daemon cannot drift apart. Without
   // it, an OUTBOX_DIR misconfigured to overlap DEDUP_DB or WA_AUTH_DIR (e.g.
   // OUTBOX_DIR=./data) would plant the outbox marker and stage media right
   // next to synced.db/auth/ here, then have the daemon refuse to boot on it.
-  await ensureOutboxDirWritable(outboxDir, outboxGuards());
+  await ensureOutboxDirWritable(outboxDir, outboxGuards(routing?.files));
   const db = openDb(getDedupDb());
   warnIfExposed(logger, outboxDir, getDedupDb());
   // DedupStore before OutboxStore: OutboxStore's constructor assumes the
@@ -61,7 +68,7 @@ async function main(): Promise<void> {
 
   logger.info({ folder, album: albumName || '(none)' }, 'import starting');
   try {
-    const stats = await importFolder(folder, { outbox, dedup, outboxDir, albumName, logger });
+    const stats = await importFolder(folder, { outbox, dedup, outboxDir, albumName, logger, targetId });
     logger.info(stats, 'import queued; run the daemon to upload to Immich');
   } finally {
     // Must run even if importFolder throws, or a failed run leaks the sqlite

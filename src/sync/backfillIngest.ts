@@ -17,6 +17,7 @@ type IngestLogger = {
 };
 
 export interface BackfillIngestDeps extends DownloadDeps {
+  targetId?: string;
   outbox: Pick<OutboxStore, 'has' | 'enqueue'>;
   dedup: Pick<DedupStore, 'has'>;
   outboxDir: string;
@@ -90,6 +91,7 @@ export async function handleBackfillMessage(
         deps.logger.info({ bytes: buffer.length }, 'backfill: unzipping');
         new AdmZip(buffer).extractAllTo(tmp, /* overwrite */ true);
         return await importFolder(tmp, {
+          targetId: deps.targetId,
           outbox: deps.outbox,
           dedup: deps.dedup,
           outboxDir: deps.outboxDir,

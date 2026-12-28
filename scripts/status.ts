@@ -26,6 +26,8 @@ const alerts = new AlertStore(db);
 console.log('wa-immich-sync status');
 console.log('---------------------');
 console.log('Total synced assets:', dedup.count());
+console.log('Synced by target:', dedup.countByTarget());
+console.log('Pending by target:', outbox.countByTarget());
 
 const last = dedup.lastSyncedAt();
 console.log('Last synced at:     ', last ? new Date(last).toISOString() : 'never');

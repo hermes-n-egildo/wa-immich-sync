@@ -7,6 +7,8 @@ import { extractMedia, type ExtractDeps } from '../wa/mediaExtractor.ts';
 import type { DedupStore } from './dedupStore.ts';
 import type { OutboxStore } from './outboxStore.ts';
 import * as staging from './staging.ts';
+import { stageIdentity } from './targetSchema.ts';
+import type { AccountRoute } from '../routing.ts';
 
 type IngestLogger = {
   info: (...a: unknown[]) => void;
@@ -17,6 +19,7 @@ type IngestLogger = {
 
 export interface IngestDeps {
   config: AppConfig;
+  routes?: ReadonlyMap<string, AccountRoute>;
   dedup: Pick<DedupStore, 'has'>;
   outbox: Pick<OutboxStore, 'has' | 'enqueue'>;
   /** Directory staged media is written to. */
@@ -44,7 +47,7 @@ export interface IngestDeps {
    * after the media row is committed: sharing its transaction would let a full
    * disk (SQLITE_FULL rolls everything back) lose the media over a reaction.
    */
-  trackReaction?: (messageId: string, key: WAMessageKey) => void;
+  trackReaction?: (messageId: string, key: WAMessageKey, targetId?: string) => void;
 }
 
 export type IngestOutcome =
@@ -85,19 +88,21 @@ export function createIngest(deps: IngestDeps) {
   }
 
   /** True when this message is already recorded, synced or still queued. */
-  function known(messageId: string): boolean {
-    return deps.dedup.has(messageId) || deps.outbox.has(messageId);
+  function known(messageId: string, targetId = 'default'): boolean {
+    return deps.dedup.has(messageId, targetId) || deps.outbox.has(messageId, targetId);
   }
 
   async function ingestOne(sock: IngestSock, m: WAMessage): Promise<IngestOutcome> {
     const jid = m.key?.remoteJid ?? '';
     let group = whitelist.get(jid);
-    if (!group) return 'skipped-not-whitelisted';
+    if (!group || (deps.routes && !deps.routes.has(jid))) return 'skipped-not-whitelisted';
+    const route = deps.routes?.get(jid);
+    const targetId = route?.target ?? 'default';
 
     // Dedup BEFORE downloading. History/append batches replay already-handled
     // messages; downloading them first wastes bandwidth and hammers WhatsApp.
     const rawId = m.key?.id ?? '';
-    if (rawId && known(`${jid}:${rawId}`)) {
+    if (rawId && known(`${jid}:${rawId}`, targetId)) {
       deps.logger.debug?.({ messageId: `${jid}:${rawId}` }, 'dedup skip (pre-download)');
       return 'skipped-dedup';
     }
@@ -129,7 +134,7 @@ export function createIngest(deps: IngestDeps) {
       return 'skipped-no-media';
     }
 
-    return serialize(item.messageId, async () => {
+    return serialize(stageIdentity(item.messageId, targetId), async () => {
       // A replacement connection can exclude the group while bytes are in flight.
       // The latest completed lookup controls any new durable capture.
       group = whitelist.get(jid);
@@ -137,7 +142,7 @@ export function createIngest(deps: IngestDeps) {
 
       // Re-check after the download: a concurrent upsert ('notify' then 'append'
       // carrying the same message) may have queued it while we awaited the bytes.
-      if (known(item.messageId)) {
+      if (known(item.messageId, targetId)) {
         deps.logger.debug?.({ messageId: item.messageId }, 'dedup skip');
         return 'skipped-dedup';
       }
@@ -153,7 +158,7 @@ export function createIngest(deps: IngestDeps) {
         // it, and nothing re-delivers it either (live upserts carry only new
         // traffic, and startBackfill pages away from it). The bytes are already
         // in memory here, so retrying costs no bandwidth.
-        const filePath = await withRetry(() => staging.stageFile(deps.outboxDir, item.messageId, item.buffer), {
+        const filePath = await withRetry(() => staging.stageFile(deps.outboxDir, stageIdentity(item.messageId, targetId), item.buffer), {
           retries: deps.stageRetries ?? 3,
           baseDelayMs: 500,
           maxDelayMs: 5_000,
@@ -166,14 +171,15 @@ export function createIngest(deps: IngestDeps) {
         group = whitelist.get(jid);
         if (!group) {
           // Another delivery may already have committed this same staged path.
-          if (!deps.outbox.has(item.messageId)) await rm(filePath, { force: true });
+          if (!deps.outbox.has(item.messageId, targetId)) await rm(filePath, { force: true });
           return 'skipped-not-whitelisted';
         }
         try {
           deps.outbox.enqueue({
+            ...(deps.routes ? { targetId } : {}),
             messageId: item.messageId,
             groupJid: item.groupJid,
-            albumName: albumNameFor(group),
+            albumName: route?.album ?? albumNameFor(group),
             filePath,
             fileName: item.fileName,
             mimeType: item.mimeType,
@@ -199,6 +205,7 @@ export function createIngest(deps: IngestDeps) {
         // Report it: this is the one loss path the outbox cannot absorb.
         try {
           deps.onCaptureFailed?.({
+            ...(deps.routes ? { targetId } : {}),
             messageId: item.messageId,
             groupJid: item.groupJid,
             error: err instanceof Error ? err.message : String(err),
@@ -214,7 +221,8 @@ export function createIngest(deps: IngestDeps) {
       }
 
       try {
-        deps.trackReaction?.(item.messageId, m.key);
+        if (deps.routes) deps.trackReaction?.(item.messageId, m.key, targetId);
+        else deps.trackReaction?.(item.messageId, m.key);
       } catch (err) {
         deps.logger.warn(
           { messageId: item.messageId, err: err instanceof Error ? err.message : String(err) },

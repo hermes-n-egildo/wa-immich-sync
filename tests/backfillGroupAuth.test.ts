@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import AdmZip from 'adm-zip';
@@ -137,4 +137,27 @@ it('keeps the database and the outbox private from the moment they are created',
   } finally {
     process.umask(umask);
   }
+});
+
+
+it('routes trusted ZIP groups independently on one WhatsApp connection and ignores the legacy ZIP grant', async () => {
+  for (const id of ['alice', 'bob']) writeFileSync(join(dir, id), `${id}-key`, { mode: 0o600 });
+  const routingFile = join(dir, 'routing.json');
+  writeFileSync(routingFile, JSON.stringify({ version: 1, targets: { alice: { apiKeyFile: 'alice' }, bob: { apiKeyFile: 'bob' } },
+    routes: { '111@g.us': { target: 'alice', backfill: true }, '222@g.us': { target: 'bob', backfill: true } } }));
+  vi.stubEnv('IMMICH_ROUTING_FILE', routingFile); vi.stubEnv('IMMICH_API_KEY', ''); vi.stubEnv('WHITELIST_GROUPS', '');
+  vi.stubEnv('BACKFILL_GROUP_JID', IMPOSTOR);
+  await import('../src/index.ts'); await vi.waitFor(() => expect(mocks.startWaClient).toHaveBeenCalledOnce());
+  const opts = mocks.startWaClient.mock.calls[0]![0];
+  const sock = fakeSock([{ id: '111@g.us', subject: 'A' }, { id: '222@g.us', subject: 'B' }, { id: IMPOSTOR, subject: 'A' }]);
+  await opts.onReady(sock);
+  await opts.onMessage(sock, zipMessage(IMPOSTOR)); expect(mocks.download).not.toHaveBeenCalled();
+  await opts.onMessage(sock, zipMessage('111@g.us')); await opts.onMessage(sock, zipMessage('222@g.us'));
+  await vi.waitFor(() => expect(sock.sendMessage).toHaveBeenCalledTimes(2));
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    const rows = db.prepare('SELECT target_id, file_path, album_name FROM outbox ORDER BY target_id').all() as { target_id: string; file_path: string; album_name: string }[];
+    expect(rows.map((r) => r.target_id)).toEqual(['alice', 'bob']); expect(rows[0]!.file_path).not.toBe(rows[1]!.file_path);
+    expect(rows.map((r) => r.album_name)).toEqual(['Sender Album', 'Sender Album']); expect(mocks.download).toHaveBeenCalledTimes(2);
+  } finally { db.close(); }
 });

@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import AdmZip from 'adm-zip';
@@ -885,4 +885,28 @@ it.each(['logout', 'transient'])('settles ZIP album and summary waits after %s w
     exit.mockRestore();
     db.close();
   }
+});
+
+
+it('uses one WhatsApp connection for two routed owners and downloads nothing for an unconfigured group', async () => {
+  const OTHER = '222@g.us';
+  const { sockets } = fakeSockets([async () => ({ ...group(GROUP, 'Daycare'), ...group(OTHER, 'Daycare') })]);
+  const configDir = mkdtempSync(join(tmpdir(), 'routed-startup-')); directories.push(configDir);
+  for (const id of ['alice', 'bob']) writeFileSync(join(configDir, id), `${id}-key`, { mode: 0o600 });
+  const path = join(configDir, 'routing.json');
+  writeFileSync(path, JSON.stringify({ version: 1, targets: { alice: { apiKeyFile: 'alice' }, bob: { apiKeyFile: 'bob' } },
+    routes: { [GROUP]: { target: 'alice', album: 'A' }, [OTHER]: { target: 'bob', album: 'B' } } }));
+  const { db, queued } = await startDaemon({ IMMICH_ROUTING_FILE: path, IMMICH_API_KEY: '', WHITELIST_GROUPS: '' });
+  try {
+    await expect.poll(() => sockets.length).toBe(1);
+    sockets[0]!.ev.emit('connection.update', { connection: 'open' });
+    sockets[0]!.deliver(photo('ALICE')); sockets[0]!.deliver(photo('BOB', OTHER));
+    await expect.poll(queued).toHaveLength(2);
+    expect(db.prepare('SELECT target_id, album_name FROM outbox ORDER BY target_id').all()).toEqual([
+      { target_id: 'alice', album_name: 'A' }, { target_id: 'bob', album_name: 'B' },
+    ]);
+    vi.mocked(downloadMediaMessage).mockClear(); sockets[0]!.deliver(photo('REJECT', '333@g.us'));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(downloadMediaMessage).not.toHaveBeenCalled(); expect(queued()).toHaveLength(2); expect(sockets).toHaveLength(1);
+  } finally { db.close(); }
 });

@@ -26,3 +26,7 @@ agentdb.rvf
 claude-flow.config*.json*
 CLAUDE.md
 .superpowers/
+
+# Local account routing and API key files
+routing.json
+secrets/

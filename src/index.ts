@@ -13,6 +13,8 @@ import {
 } from './config.ts';
 import { logger } from './logger.ts';
 import { ImmichClient } from './immich/client.ts';
+import { loadRoutingConfig } from './routing.ts';
+import { TargetRegistry } from './immich/targetRegistry.ts';
 import { openDb } from './sync/db.ts';
 import { DedupStore } from './sync/dedupStore.ts';
 import { OutboxStore } from './sync/outboxStore.ts';
@@ -43,8 +45,10 @@ async function main(): Promise<void> {
   // Before any file is created: they hold login data, group IDs and photos.
   process.umask(0o077);
 
-  const config = loadConfig();
-  const { immichUrl, immichApiKey } = loadImmichEnv();
+  const routing = loadRoutingConfig();
+  const config = loadConfig(routing ? [...routing.routes.keys()] : undefined);
+  if (routing) config.backfillGroupJid = undefined; // ZIP authorization comes from each exact route.
+  const { immichUrl, immichApiKey } = loadImmichEnv(!routing);
 
   logger.info(
     {
@@ -59,7 +63,8 @@ async function main(): Promise<void> {
     logger.warn('BACKFILL_GROUP_NAME is no longer used; zip backfill is off until BACKFILL_GROUP_JID is set');
   }
 
-  const immich = new ImmichClient({ baseUrl: immichUrl, apiKey: immichApiKey });
+  const registry = routing ? new TargetRegistry(immichUrl, routing) : undefined;
+  const immich = routing ? undefined : new ImmichClient({ baseUrl: immichUrl, apiKey: immichApiKey });
 
   // No Immich readiness gate: ingest stages media to disk regardless of
   // whether Immich is reachable, and drain retries with backoff until it
@@ -81,7 +86,7 @@ async function main(): Promise<void> {
   // overlap. The guard list itself lives in outboxGuards() (src/config.ts) so
   // this daemon and scripts/import-export.ts — the other caller of
   // ensureOutboxDirWritable — cannot drift apart and silently drop the check.
-  await ensureOutboxDirWritable(outboxDir, outboxGuards());
+  await ensureOutboxDirWritable(outboxDir, outboxGuards(routing?.files));
 
   const db = openDb(dedupDb);
   warnIfExposed(logger, outboxDir, dedupDb);
@@ -120,10 +125,12 @@ async function main(): Promise<void> {
     dedupDb,
     { captured: config.reactionEmoji, stored: config.storedReactionEmoji },
     logger,
+    routing ? (jid) => routing.routes.get(jid)?.target : undefined,
   );
 
   const ingest = createIngest({
     config,
+    routes: routing?.routes,
     dedup,
     outbox,
     outboxDir,
@@ -147,6 +154,7 @@ async function main(): Promise<void> {
   const drainSettings = getDrainSettings();
   const drain = startDrain({
     immich,
+    getImmich: registry ? (id) => registry.get(id) : undefined,
     outbox,
     logger,
     ...drainSettings,
@@ -392,13 +400,17 @@ async function main(): Promise<void> {
       // Zip archives dropped in the dedicated backfill group are imported, not
       // treated as normal media. Exact jid only: a group's subject is chosen by
       // whoever created it, so it must never authorize a download.
-      if (config.backfillGroupJid && jid === config.backfillGroupJid && isBackfillArchive(m)) {
-        const admittedAlbum = backfillAlbumKnown ? Promise.resolve(backfillDefaultAlbum) : firstBackfillAlbum;
+      const zipRoute = routing?.routes.get(jid);
+      const acceptsZip = routing ? zipRoute?.backfill === true : config.backfillGroupJid && jid === config.backfillGroupJid;
+      if (acceptsZip && isBackfillArchive(m)) {
+        const admittedAlbum = routing ? Promise.resolve(zipRoute?.album ?? config.singleAlbumName ?? 'WhatsApp Backfill')
+          : backfillAlbumKnown ? Promise.resolve(backfillDefaultAlbum) : firstBackfillAlbum;
         background(handleBackfillMessage(zipRequests, m, {
           outbox,
           dedup,
           outboxDir,
           logger,
+          targetId: zipRoute?.target,
           defaultAlbum: backfillDefaultAlbum,
           resolveDefaultAlbum: () => admittedAlbum,
           serializeImport: serializeZipImport,

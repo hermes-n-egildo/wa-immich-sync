@@ -207,6 +207,94 @@ unless a newer matching rename confirms the name on this connection. A group tha
 did not match when the connection opened is picked up at the next reconnect. Files
 that come from a chat export get no reactions.
 
+## Multiple Immich accounts, one WhatsApp connection
+
+Keep one daemon, one WhatsApp pairing and one persistent data volume. Set a
+single `IMMICH_URL` for your server and `IMMICH_ROUTING_FILE` for account routing.
+Each exact group JID selects one account; several groups may select the same
+account. Unconfigured groups are rejected before downloading media. Direct
+messages and routing by group name are not enabled in this mode.
+
+Each owner creates their own Immich API key with `asset.upload`, `album.read`,
+`album.create` and `albumAsset.create`. Put each key in a separate readable file
+with mode `0600` or `0400` (no group/other access). The file contains only the key
+and an optional trailing newline. Keep keys out of Git and the routing JSON.
+
+Start with [routing.example.json](routing.example.json):
+
+```json
+{
+  "version": 1,
+  "targets": {
+    "alice": { "apiKeyFile": "/run/secrets/immich-alice" },
+    "bob": { "apiKeyFile": "/run/secrets/immich-bob" }
+  },
+  "routes": {
+    "111111111111111@g.us": { "target": "alice", "album": "WhatsApp" },
+    "222222222222222@g.us": { "target": "bob", "album": "WhatsApp" }
+  }
+}
+```
+
+Mount the config and key files read-only into the existing container, outside
+`OUTBOX_DIR`, and add `IMMICH_ROUTING_FILE=/app/config/routing.json` to its environment.
+`apiKeyFile` paths are absolute or relative to the routing file's directory.
+For bind-mounted secrets, the container's UID must be able to read them; some
+Compose secret mounts have world-readable defaults, which this loader rejects.
+Use a mode-preserving private bind mount or configure the mount permissions.
+
+The routing file replaces `WHITELIST_GROUPS`, `IMMICH_API_KEY` and the global
+`BACKFILL_GROUP_JID`. Other settings, including media types, backfill history,
+reactions and health monitoring, still apply. Omit `album` to use the usual album
+mode and group name; `"album": ""` disables filing for that route. Add
+`"backfill": true` only to a trusted exact group that may submit chat-export ZIPs
+into that target. All members of that group can import into its selected account.
+A ZIP caption selects only an album within that account; it cannot select another
+account. Captionless ZIPs use the route's album or `SINGLE_ALBUM_NAME`/`WhatsApp Backfill`.
+
+Configuration is loaded at startup. Restart the daemon after adding a user or
+route; keep the existing auth volume and do not pair again. Give the new owner a
+key file, add a target and their group route, restart, then send one fresh photo.
+Verify it in that owner's Immich timeline and album. If reactions are enabled,
+verify ⏳ changes to ✅ after the upload and album entry. Send only to groups whose
+members have agreed to the configured destination.
+
+Queued rows remember their target and album, so editing a group route cannot
+redirect an existing upload. Each target has its own credentials and album cache;
+a rejected/missing account retains its files and retries without blocking healthy
+accounts. `npm run status` includes pending and synced counts by target.
+
+**Keep target IDs tied to the same Immich owner permanently.** Rotate a key only
+for that same owner. Use a new target ID for a different account; changing the key
+or server behind an occupied target can redirect its queued private media.
+
+### Upgrade an existing single-account instance
+
+Stop it first and preserve a consistent copy of its media database and staged
+outbox before upgrading. The first start migrates existing media rows atomically
+to target `default`, preserving paths, retries, timestamps and upload results.
+If enabling routing on an existing database, include a `default` target with a
+key for the original owner, even if all new group routes use other target IDs.
+Without it, old queued rows remain retained and deferred; no other account is
+used as a fallback. Turning routing off likewise retains non-default queued rows.
+Existing login data is unchanged by this migration.
+
+Folder imports select a destination explicitly when more than one target exists:
+
+```bash
+npm run import -- /path/to/export --target alice --album "Older Photos"
+```
+
+The same imported bytes can be queued independently for different accounts;
+deduplication and staged files are scoped to the selected target. Legacy config
+without `IMMICH_ROUTING_FILE` keeps working with its original defaults.
+
+Do not roll back to an older binary against a database containing multiple
+accounts: older versions do not understand their identities. Keep the current
+binary when reverting routing configuration, or restore a consistent media
+DB/outbox backup made before migration while stopped. Never restore old WhatsApp
+login data; it advances independently.
+
 ## Media that arrives late
 
 WhatsApp deletes media from its servers after some time. If a photo or video is already gone when
