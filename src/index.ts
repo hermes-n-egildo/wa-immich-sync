@@ -284,14 +284,27 @@ async function main(): Promise<void> {
   // Keep each delivery's deferred captures sequential without coupling separate
   // upserts or history events when the first lookup releases them together.
   const deferredMediaTails = new WeakMap<object, Promise<void>>();
+  const captureDeferred = async (m: WAMessage, delivery: object): Promise<void> => {
+    const jid = m.key?.remoteJid ?? '';
+    for (;;) {
+      // Lookup waits are independent. Only ready captures join the delivery's
+      // chain, so an unresolved group cannot block one already authorized.
+      await waitForGroups(jid);
+      const previous = deferredMediaTails.get(delivery) ?? Promise.resolve();
+      const task = previous.then(async () => {
+        // A reconnect during the earlier capture can invalidate readiness.
+        // Release this turn before waiting for another lookup.
+        if (!groupsReady(jid)) return false;
+        await captureMedia(m);
+        return true;
+      });
+      deferredMediaTails.set(delivery, task.then(() => {}, () => {}));
+      if (await task) return;
+    }
+  };
   const captureWhenReady = (m: WAMessage, delivery: object) => {
     if (groupsReady(m.key?.remoteJid ?? '')) return captureMedia(m);
-    const previous = deferredMediaTails.get(delivery) ?? Promise.resolve();
-    const task = background(previous.then(async () => {
-      await waitForGroups(m.key?.remoteJid ?? '');
-      await captureMedia(m);
-    }), 'deferred media process threw');
-    deferredMediaTails.set(delivery, task);
+    background(captureDeferred(m, delivery), 'deferred media process threw');
     return Promise.resolve('deferred' as const);
   };
 

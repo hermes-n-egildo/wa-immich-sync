@@ -716,6 +716,63 @@ it.each([
   }
 });
 
+it.each([
+  { kind: 'upsert', admit: false },
+  { kind: 'history', admit: false },
+  { kind: 'upsert', admit: true },
+  { kind: 'history', admit: true },
+])('does not let an unresolved group hold a deferred $kind capture after reconnect (admit=$admit)', async ({ kind, admit }) => {
+  let firstLookup!: (groups: object) => void;
+  let nextLookup!: (groups: object) => void;
+  let release!: () => void;
+  const UNKNOWN = '120363000000000009@g.us';
+  const { sockets } = fakeSockets([
+    () => new Promise((resolve) => { firstLookup = resolve; }),
+    () => new Promise((resolve) => { nextLookup = resolve; }),
+  ]);
+  const { db, queued } = await startDaemon({ BACKFILL: 'true' });
+  try {
+    await expect.poll(() => sockets.length).toBe(1);
+    sockets[0]!.ev.emit('connection.update', { connection: 'open' });
+    vi.mocked(downloadMediaMessage).mockImplementation(async (m) => {
+      if (m.key.id === 'STALLED') return new Promise<Buffer>((resolve) => {
+        release = () => resolve(Buffer.from('stalled'));
+      });
+      return Buffer.from('photo');
+    });
+    const messages = [
+      ...photo('STALLED')['messages.upsert'].messages,
+      ...photo('UNKNOWN', UNKNOWN)['messages.upsert'].messages,
+      ...photo('READY')['messages.upsert'].messages,
+    ];
+    sockets[0]!.deliver(kind === 'upsert' ? { 'messages.upsert': { type: 'append', messages } }
+      : { 'messaging-history.set': { messages } } as BaileysEventMap);
+    await new Promise((resolve) => setImmediate(resolve));
+    firstLookup(group(GROUP, 'Daycare'));
+    await expect.poll(() => typeof release).toBe('function');
+    expect(queued()).toEqual([]);
+    expect(vi.mocked(downloadMediaMessage)).toHaveBeenCalledTimes(1);
+    sockets[0]!.ev.emit('connection.update', { connection: 'close' });
+    await expect.poll(() => (pass(1_000), sockets.length)).toBe(2);
+    sockets[1]!.ev.emit('connection.update', { connection: 'open' });
+    await expect.poll(() => typeof nextLookup).toBe('function');
+    release();
+    // Group lookup is still pending on the replacement socket.
+    await expect.poll(queued, { timeout: 500 }).toEqual([`${GROUP}:READY`, `${GROUP}:STALLED`]);
+    expect(vi.mocked(downloadMediaMessage).mock.calls.map(([m]) => m.key.id)).toEqual(['STALLED', 'READY']);
+  } finally {
+    release?.();
+    nextLookup?.({ ...group(GROUP, 'Daycare'), ...(admit ? group(UNKNOWN, 'Daycare') : {}) });
+    await expect.poll(queued).toEqual([
+      `${GROUP}:READY`, `${GROUP}:STALLED`, ...(admit ? [`${UNKNOWN}:UNKNOWN`] : []),
+    ]);
+    expect(vi.mocked(downloadMediaMessage).mock.calls.map(([m]) => m.key.id)).toEqual([
+      'STALLED', 'READY', ...(admit ? ['UNKNOWN'] : []),
+    ]);
+    db.close();
+  }
+});
+
 it.each(['valid', 'invalid'])('sends one %s ZIP result after its first socket opens', async (kind) => {
   const { sockets } = fakeSockets([async () => group(GROUP, 'Daycare')]);
   const { db } = await startDaemon({ BACKFILL_GROUP_JID: ZIP_GROUP });
