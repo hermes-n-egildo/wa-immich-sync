@@ -90,6 +90,15 @@ export class OutboxStore {
 
   get legacyZipCutover(): number | null { return this.captures.legacyZipCutover; }
 
+  /** Once enabled, config-only rollback must not weaken captured media's policy. */
+  enableRoutedPolicy(): void {
+    this.db.prepare("INSERT OR REPLACE INTO capture_metadata VALUES ('routed_policy', 1)").run();
+  }
+
+  get routedPolicyRequired(): boolean {
+    return !!this.db.prepare("SELECT 1 FROM capture_metadata WHERE key='routed_policy' AND value=1").get();
+  }
+
   acceptsZip(messageId: string, timestampSeconds: number): boolean {
     return this.captures.acceptsSubmission(messageId, timestampSeconds);
   }

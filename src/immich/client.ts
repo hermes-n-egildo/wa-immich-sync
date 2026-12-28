@@ -153,6 +153,11 @@ export class ImmichClient {
       body: JSON.stringify({ ids: [assetId] }),
     });
     if (!res.ok) {
+      if (res.status === 404 || res.status === 410) {
+        // Keep the recorded name, but resolve it again (including ownership)
+        // on the next queued attempt after a definitively missing album.
+        for (const [name, cachedId] of this.albumCache) if (cachedId === albumId) this.albumCache.delete(name);
+      }
       throw new Error(`Immich add-to-album failed (${res.status}): ${await safeText(res)}`);
     }
     // Immich also answers 200 when it refuses the asset; the reason is per asset.

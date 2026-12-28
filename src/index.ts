@@ -66,9 +66,6 @@ async function main(): Promise<void> {
     logger.warn('BACKFILL_GROUP_NAME is no longer used; zip backfill is off until BACKFILL_GROUP_JID is set');
   }
 
-  const registry = routing ? new TargetRegistry(immichUrl, routing) : undefined;
-  const immich = routing ? undefined : new ImmichClient({ baseUrl: immichUrl, apiKey: immichApiKey });
-
   // No Immich readiness gate: ingest stages media to disk regardless of
   // whether Immich is reachable, and drain retries with backoff until it
   // answers. Blocking startup on `immich.ping()` used to abort the whole
@@ -98,6 +95,14 @@ async function main(): Promise<void> {
   // that DedupStore's constructor creates.
   const dedup = new DedupStore(db);
   const outbox = new OutboxStore(db);
+  if (routing) outbox.enableRoutedPolicy();
+  // The original default owner survives config rollback; so must its owned-
+  // album checks and redirect refusal. Other target IDs stay unavailable.
+  const clientRouting = routing ?? (outbox.routedPolicyRequired ? {
+    files: [], routes: new Map(), targets: new Map([['default', immichApiKey]]),
+  } : undefined);
+  const registry = clientRouting ? new TargetRegistry(immichUrl, clientRouting) : undefined;
+  const immich = registry ? undefined : new ImmichClient({ baseUrl: immichUrl, apiKey: immichApiKey });
   const alertStore = new AlertStore(db);
 
   // A crash between staging a file and inserting its row leaves an orphan.
@@ -419,7 +424,7 @@ async function main(): Promise<void> {
           logger,
           targetId: zipRoute?.target,
           defaultAlbum: routing ? zipRoute?.album ?? config.singleAlbumName ?? 'WhatsApp Backfill' : backfillDefaultAlbum,
-          resolveDefaultAlbum: routing ? undefined : () => admittedAlbum,
+          resolveDefaultAlbum: routing || backfillAlbumKnown ? undefined : () => admittedAlbum,
           serializeImport: serializeZipImport,
         }), 'backfill task failed');
         return;

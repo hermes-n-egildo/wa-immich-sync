@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import AdmZip from 'adm-zip';
 import Database from 'better-sqlite3';
 import type { WAMessage } from '@whiskeysockets/baileys';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
@@ -80,7 +82,7 @@ beforeEach(() => {
   vi.stubEnv('LOG_LEVEL', 'silent');
 });
 
-afterEach(async () => {
+async function stopDaemons() {
   const handlers = process.listeners('SIGTERM').filter((handler) => !originalListeners.get('SIGTERM')!.has(handler));
   const exit = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
   try {
@@ -92,6 +94,10 @@ afterEach(async () => {
       for (const handler of process.listeners(signal)) if (!originalListeners.get(signal)!.has(handler)) process.off(signal, handler);
     }
   }
+}
+
+afterEach(async () => {
+  await stopDaemons();
   vi.unstubAllEnvs();
   rmSync(dir, { recursive: true, force: true });
 });
@@ -258,4 +264,81 @@ it('keeps a replayed ZIP submission with its original account and permits a fres
   const db = new Database(dbPath, { readonly: true });
   try { expect(db.prepare('SELECT target_id FROM outbox ORDER BY target_id').all()).toEqual([{ target_id: 'alice' }, { target_id: 'bob' }]); }
   finally { db.close(); }
+});
+
+it('pins an already-resolved legacy ZIP album before download, including replay after routing enablement', async () => {
+  vi.stubEnv('BACKFILL_GROUP_JID', APPROVED);
+  mocks.download.mockRejectedValueOnce(new Error('synthetic download failure'));
+  await import('../src/index.ts'); await vi.waitFor(() => expect(mocks.startWaClient).toHaveBeenCalledOnce());
+  const opts = mocks.startWaClient.mock.calls[0]![0];
+  const sock = fakeSock([{ id: '111@g.us', subject: 'Original album' }, { id: APPROVED, subject: 'ZIP' }]);
+  await opts.onReady(sock);
+  const message = zipMessage(APPROVED); delete message.message!.documentMessage!.caption;
+  await opts.onMessage(sock, message); await vi.waitFor(() => expect(sock.sendMessage).toHaveBeenCalledOnce());
+  const firstDb = new Database(dbPath, { readonly: true });
+  try { expect(firstDb.prepare('SELECT target_id, album_name FROM wa_capture_destinations').get()).toEqual({ target_id: 'default', album_name: 'Original album' }); }
+  finally { firstDb.close(); }
+  await stopDaemons(); vi.resetModules();
+  writeFileSync(join(dir, 'key'), 'test-key', { mode: 0o600 });
+  const routingFile = join(dir, 'routing.json');
+  writeFileSync(routingFile, JSON.stringify({ version: 1, targets: { default: { apiKeyFile: 'key' } },
+    routes: { [APPROVED]: { target: 'default', album: 'New album', backfill: true } } }));
+  vi.stubEnv('IMMICH_ROUTING_FILE', routingFile);
+  await import('../src/index.ts'); await vi.waitFor(() => expect(mocks.startWaClient).toHaveBeenCalledTimes(2));
+  const replayOpts = mocks.startWaClient.mock.calls[1]![0]; const replaySock = fakeSock([{ id: APPROVED, subject: 'ZIP' }]);
+  await replayOpts.onReady(replaySock); await replayOpts.onMessage(replaySock, message);
+  await vi.waitFor(() => expect(replaySock.sendMessage).toHaveBeenCalledOnce());
+  const db = new Database(dbPath, { readonly: true });
+  try { expect(db.prepare('SELECT album_name FROM outbox').get()).toEqual({ album_name: 'Original album' }); } finally { db.close(); }
+});
+
+it.each(['owned-after-rollback', 'redirect-after-rollback', 'never-routed-legacy'])('preserves default-account policy: %s', async (mode) => {
+  const received: string[] = []; const writes: string[] = [];
+  const sink = createServer((req, res) => { received.push(req.url!); req.resume(); res.end('{}'); });
+  sink.listen(0, '127.0.0.1'); await once(sink, 'listening');
+  const origin = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* drain synthetic request */ }
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/api/assets') {
+      if (mode === 'redirect-after-rollback') res.writeHead(307, { location: `http://127.0.0.1:${(sink.address() as { port: number }).port}/capture` }).end();
+      else res.end(JSON.stringify({ id: 'asset', status: 'created' }));
+    } else if (req.url === '/api/users/me') res.end(JSON.stringify({ id: 'original-owner' }));
+    else if (req.url === '/api/albums') res.end(JSON.stringify([
+      { id: 'foreign', albumName: 'Sender Album', ownerId: 'someone-else' },
+      { id: 'owned', albumName: 'Sender Album', ownerId: 'original-owner' },
+    ]));
+    else { writes.push(req.url!); res.end(JSON.stringify([{ id: 'asset', success: true }])); }
+  });
+  origin.listen(0, '127.0.0.1'); await once(origin, 'listening');
+  vi.stubEnv('IMMICH_URL', `http://127.0.0.1:${(origin.address() as { port: number }).port}`);
+  vi.stubEnv('BACKFILL_GROUP_JID', APPROVED);
+  if (mode !== 'never-routed-legacy') {
+    writeFileSync(join(dir, 'key'), 'test-key', { mode: 0o600 });
+    const file = join(dir, 'routing.json');
+    writeFileSync(file, JSON.stringify({ version: 1, targets: { default: { apiKeyFile: 'key' } }, routes: { [APPROVED]: { target: 'default', backfill: true } } }));
+    vi.stubEnv('IMMICH_ROUTING_FILE', file);
+  }
+  try {
+    await import('../src/index.ts'); await vi.waitFor(() => expect(mocks.startWaClient).toHaveBeenCalledOnce());
+    const opts = mocks.startWaClient.mock.calls[0]![0]; const sock = fakeSock([{ id: APPROVED, subject: 'ZIP' }]);
+    await opts.onReady(sock); await opts.onMessage(sock, zipMessage(APPROVED));
+    await vi.waitFor(() => expect(sock.sendMessage).toHaveBeenCalledOnce());
+    await stopDaemons(); vi.resetModules(); vi.stubEnv('IMMICH_ROUTING_FILE', '');
+    await import('../src/index.ts'); await vi.waitFor(() => expect(mocks.startWaClient).toHaveBeenCalledTimes(2));
+    const db = new Database(dbPath, { readonly: true });
+    try {
+      if (mode === 'redirect-after-rollback') {
+        await vi.waitFor(() => expect(db.prepare('SELECT attempts FROM outbox').get()).toEqual({ attempts: 1 }));
+        expect(received).toEqual([]); expect(db.prepare('SELECT COUNT(*) AS n FROM synced').get()).toEqual({ n: 0 });
+      } else {
+        await vi.waitFor(() => expect(db.prepare('SELECT COUNT(*) AS n FROM synced').get()).toEqual({ n: 1 }));
+        expect(writes).toEqual([mode === 'never-routed-legacy' ? '/api/albums/foreign/assets' : '/api/albums/owned/assets']);
+      }
+    } finally { db.close(); }
+  } finally {
+    await stopDaemons();
+    await Promise.all([origin, sink].map((server) => new Promise<void>((resolve, reject) => {
+      server.close((err) => err ? reject(err) : resolve()); server.closeAllConnections();
+    })));
+  }
 });

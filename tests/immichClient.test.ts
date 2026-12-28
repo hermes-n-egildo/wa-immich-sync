@@ -162,6 +162,26 @@ describe('ImmichClient', () => {
 
 
 describe('owned album selection for routed accounts', () => {
+  it.each([404, 410])('resolves a replacement owned album after a cached album returns %s', async (missingStatus) => {
+    let replaced = false;
+    const writes: string[] = [];
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/users/me')) return jsonRes({ id: 'alice' });
+      if (init?.method === 'PUT') {
+        writes.push(url);
+        return url.endsWith('/old/assets') && replaced ? jsonRes({}, false, missingStatus) : jsonRes([{ id: 'asset', success: true }]);
+      }
+      return jsonRes([{ id: 'foreign', albumName: 'Family', ownerId: 'bob' }, { id: replaced ? 'replacement' : 'old', albumName: 'Family', ownerId: 'alice' }]);
+    });
+    const client = new ImmichClient({ baseUrl: 'http://immich', apiKey: 'alice-key', ownedAlbumsOnly: true, fetchImpl: fetchImpl as typeof fetch });
+    await client.addToAlbum(await client.ensureAlbum('Family'), 'asset');
+    replaced = true;
+    await expect(client.addToAlbum(await client.ensureAlbum('Family'), 'asset')).rejects.toThrow();
+    await client.addToAlbum(await client.ensureAlbum('Family'), 'asset');
+    expect(writes).toEqual(['http://immich/api/albums/old/assets', 'http://immich/api/albums/old/assets', 'http://immich/api/albums/replacement/assets']);
+  });
+
   it.each(['v2', 'v4'])('ignores another owner’s same-name shared album (%s)', async (version) => {
     const album = (id: string, owner: string) => ({ id, albumName: 'Family', ...(version === 'v2'
       ? { ownerId: owner } : { albumUsers: [{ role: 'owner', user: { id: owner } }] }) });

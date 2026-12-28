@@ -140,6 +140,11 @@ export class ReactionStore {
   /** The upload has finished, so `stored` is shown in place of `captured`. */
   showsStored(messageId: string, targetId?: string): boolean {
     if (!this.emojis.stored) return false;
+    return this.isStored(messageId, targetId);
+  }
+
+  /** Uploaded state is independent of which reaction emojis are configured. */
+  isStored(messageId: string, targetId?: string): boolean {
     return this.db.prepare(`SELECT 1 FROM synced WHERE message_id = ? AND source = 'whatsapp'
       AND target_id = COALESCE(?, (SELECT target_id FROM reaction_queue WHERE message_id = ?), 'default')`).get(messageId, targetId ?? null, messageId) !== undefined;
   }
@@ -506,7 +511,8 @@ export function createReactor(deps: ReactorDeps) {
           const messageId = `${remoteJid}:${id}`;
           const currentTarget = deps.targetForGroup?.(remoteJid);
           const targetId = store.captureTarget(messageId) ?? currentTarget;
-          text = deps.targetForGroup && !currentTarget ? '' : store.showsStored(messageId, targetId) ? emojis.stored
+          const stored = emojis.stored ? store.showsStored(messageId, targetId) : store.isStored(messageId, targetId);
+          text = deps.targetForGroup && !currentTarget ? '' : stored ? emojis.stored ?? emojis.captured
             : !deps.targetForGroup || (targetId && store.hasPending(messageId, targetId)) ? emojis.captured : '';
         }, 'could not check whether a reaction is out of date');
       }

@@ -26,7 +26,9 @@ it('requires a configured target before creating a database or staging files', (
 it('persists the explicit import target and allows the same bytes for another owner', () => {
   for (const id of ['alice', 'bob']) execFileSync(process.execPath, [...command(), '--target', id, '--album', 'Old Photos'], { env, timeout: 10_000 });
   const db = openDb(env.DEDUP_DB!);
-  try { expect(db.prepare('SELECT target_id, album_name FROM outbox ORDER BY target_id').all()).toEqual([
+  try {
+    expect(db.prepare("SELECT value FROM capture_metadata WHERE key='routed_policy'").get()).toEqual({ value: 1 });
+    expect(db.prepare('SELECT target_id, album_name FROM outbox ORDER BY target_id').all()).toEqual([
     { target_id: 'alice', album_name: 'Old Photos' }, { target_id: 'bob', album_name: 'Old Photos' },
   ]); } finally { db.close(); }
 });

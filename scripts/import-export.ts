@@ -65,6 +65,7 @@ async function main(): Promise<void> {
   // `synced` table (created by DedupStore) already exists on this connection.
   const dedup = new DedupStore(db);
   const outbox = new OutboxStore(db);
+  if (routing) outbox.enableRoutedPolicy();
 
   logger.info({ folder, album: albumName || '(none)' }, 'import starting');
   try {

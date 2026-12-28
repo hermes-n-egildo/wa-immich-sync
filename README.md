@@ -297,6 +297,11 @@ If enabling routing on an existing database, include a `default` target with a
 key for the original owner, even if all new group routes use other target IDs.
 Without it, old queued rows remain retained and deferred; no other account is
 used as a fallback. Turning routing off likewise retains non-default queued rows.
+Once routing has been enabled, the database retains its protected client policy:
+env-only mode uses the original `default` key with owned-album verification,
+redirect refusal and bounded requests. Keep the same original owner/server and
+all five routed key permissions, including `user.read`, after that config rollback.
+Databases that have never enabled routing keep the legacy client behavior.
 Existing login data is unchanged by this migration.
 
 Old folder/ZIP imports store content digests without a WhatsApp submission ID.

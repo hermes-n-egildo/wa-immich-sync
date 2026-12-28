@@ -23,11 +23,12 @@ let failAlice: boolean; let heldAlice: (() => void) | undefined;
 let seen: { key: string; path: string; body: string }[];
 let databases: Database.Database[];
 let visibleAlbums: unknown[]; let denyIdentity: boolean;
+let deletedAlbumKey: string | undefined;
 const routing = (): RoutingConfig => ({ files: [], targets: new Map([['alice', 'alice-key'], ['bob', 'bob-key']]),
   routes: new Map([['111@g.us', { target: 'alice', album: 'Family' }], ['222@g.us', { target: 'bob', album: 'Family' }]]) });
 const config = { whitelist: ['111@g.us', '222@g.us'], mediaTypes: ['image' as const], backfill: false, albumMode: 'per-group' as const };
 beforeEach(async () => {
-  visibleAlbums = []; denyIdentity = false;
+  visibleAlbums = []; denyIdentity = false; deletedAlbumKey = undefined;
   dir = mkdtempSync(join(tmpdir(), 'account-routing-')); databases = []; seen = []; failAlice = false; heldAlice = undefined;
   server = createServer(async (req, res) => {
     const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(Buffer.from(chunk));
@@ -39,7 +40,8 @@ beforeEach(async () => {
       else if (path === '/api/assets') res.end(JSON.stringify({ id: `${key}-asset`, status: 'created' }));
       else if (path === '/api/albums' && req.method === 'GET') res.end(JSON.stringify(visibleAlbums));
       else if (path === '/api/albums') res.end(JSON.stringify({ id: `${key}-album` }));
-      else if (path === `/api/albums/${key}-album/assets`) res.end(JSON.stringify([{ id: `${key}-asset`, success: true }]));
+      else if (path === `/api/albums/${key}-album/assets` && deletedAlbumKey === key) { res.statusCode = 404; res.end('{}'); }
+      else if (path === `/api/albums/${key}-album/assets` || path === `/api/albums/${key}-replacement/assets`) res.end(JSON.stringify([{ id: `${key}-asset`, success: true }]));
       else { res.statusCode = 403; res.end('wrong account album'); }
     };
     if (key === 'alice-key' && body.includes('HOLD-ALICE')) heldAlice = finish;
@@ -195,6 +197,23 @@ it('retains media and sends no album writes when the routed key lacks ownership 
   expect(state.outbox.depth()).toBe(0);
 });
 
+it('retries a deleted album using its owned replacement and completes the queued media', async () => {
+  const state = stores(); const { ingest } = ingress(state);
+  let clock = 10_000; const worker = drain(state, routing(), () => clock);
+  await ingest.ingest(sock, message('111@g.us', 'BEFORE-DELETE'));
+  expect((await worker.tick()).uploaded).toBe(1);
+  deletedAlbumKey = 'alice-key';
+  visibleAlbums = [{ id: 'bob-key-album', albumName: 'Family', ownerId: 'bob-key-user' },
+    { id: 'alice-key-replacement', albumName: 'Family', ownerId: 'alice-key-user' }];
+  await ingest.ingest(sock, message('111@g.us', 'AFTER-DELETE')); clock = 20_000;
+  expect((await worker.tick()).deferred).toBe(1);
+  expect(state.outbox.depth()).toBe(1); expect(existsSync(state.outbox.allFilePaths()[0]!)).toBe(true);
+  clock = 30_000; expect((await worker.tick()).uploaded).toBe(1); expect(state.outbox.depth()).toBe(0);
+  expect(seen.filter((r) => r.path.endsWith('/assets') && r.path !== '/api/assets').map((r) => r.path)).toEqual([
+    '/api/albums/alice-key-album/assets', '/api/albums/alice-key-album/assets', '/api/albums/alice-key-replacement/assets',
+  ]);
+});
+
 
 it('keeps a dropped live capture bound to its original owner and album across restart', async () => {
   let state = stores(); await ingress(state).ingest.ingest(sock, message('111@g.us', 'DROPPED'));
@@ -231,19 +250,20 @@ it.each([1, 10])('schedules later healthy work while another target is stalled (
 });
 
 
-it('rewrites reaction retries using the captured destination even after route reassignment and queue cleanup', async () => {
+it.each(['done', undefined])('rewrites reaction retries using the captured destination after reassignment and cleanup (stored=%s)', async (storedEmoji) => {
   const state = stores(); await ingress(state).ingest.ingest(sock, message('111@g.us', 'REACTION'));
   await drain(state).tickAt(10_000);
-  const store = new ReactionStore(state.db, { captured: 'wait', stored: 'done' });
+  const store = new ReactionStore(state.db, { captured: 'wait', stored: storedEmoji });
   const key = { remoteJid: '111@g.us', id: 'REACTION' };
   store.add('111@g.us:REACTION', key, Date.now(), 'alice');
-  expect(store.next(Date.now(), ['111@g.us'])).toMatchObject({ stage: 'stored' });
+  expect(store.next(Date.now(), ['111@g.us'])).toMatchObject({ stage: storedEmoji ? 'stored' : 'captured' });
   store.remove('111@g.us:REACTION');
   const reactor = createReactor({ store, logger, targetForGroup: () => 'bob' });
   try {
     const socket = { ws: { isOpen: true, on: vi.fn(), off: vi.fn() }, relayMessage: vi.fn() } as never;
     reactor.connect(socket, ['111@g.us']);
-    expect(reactor.updateOutgoing({ reactionMessage: { key, text: 'wait' } }).reactionMessage?.text).toBe('done');
+    expect(reactor.updateOutgoing({ reactionMessage: { key, text: 'wait' } }).reactionMessage?.text).toBe(storedEmoji ?? 'wait');
+    expect(reactor.updateOutgoing({ reactionMessage: { key: { ...key, id: 'unknown' }, text: 'wait' } }).reactionMessage?.text).toBe('');
     reactor.setGroups(socket, []);
     expect(reactor.updateOutgoing({ reactionMessage: { key, text: 'wait' } }).reactionMessage?.text).toBe('');
   } finally { reactor.stop(); }
