@@ -241,6 +241,8 @@ membership cannot be pulled through the live connection at all. Two reliable opt
 ZIP downloads and album lookups proceed independently. Imports write files one at a time,
 without holding up normal photos in the same delivery batch.
 If an import finishes before the connection opens, its summary waits for an open connection.
+Extracted temporary files are removed before that wait. A failed summary send is logged;
+it does not undo an import or report a queued import as failed.
 The configured backfill JID authorizes ZIP imports only; normal photos in that group still need
 to match `WHITELIST_GROUPS`.
 

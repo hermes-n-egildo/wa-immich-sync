@@ -79,45 +79,48 @@ export async function handleBackfillMessage(
   const fileName: string = found.doc.fileName ?? 'archive.zip';
   deps.logger.info({ fileName }, 'backfill: zip received, downloading');
 
-  let tmp: string | undefined;
+  let summary: string;
   try {
     const normalized = { key: m.key, message: { documentMessage: found.doc } } as WAMessage;
     const buffer = await mediaDownload(sock, normalized, deps)();
     const albumName = caption || (deps.resolveDefaultAlbum ? await deps.resolveDefaultAlbum() : deps.defaultAlbum);
     const importArchive = async () => {
-      tmp = mkdtempSync(join(tmpdir(), 'wa-backfill-'));
-      deps.logger.info({ bytes: buffer.length }, 'backfill: unzipping');
-      new AdmZip(buffer).extractAllTo(tmp, /* overwrite */ true);
-      return importFolder(tmp, {
-        outbox: deps.outbox,
-        dedup: deps.dedup,
-        outboxDir: deps.outboxDir,
-        albumName,
-        logger: deps.logger,
-      });
+      const tmp = mkdtempSync(join(tmpdir(), 'wa-backfill-'));
+      try {
+        deps.logger.info({ bytes: buffer.length }, 'backfill: unzipping');
+        new AdmZip(buffer).extractAllTo(tmp, /* overwrite */ true);
+        return await importFolder(tmp, {
+          outbox: deps.outbox,
+          dedup: deps.dedup,
+          outboxDir: deps.outboxDir,
+          albumName,
+          logger: deps.logger,
+        });
+      } finally {
+        try { rmSync(tmp, { recursive: true, force: true }); } catch (err) {
+          deps.logger.error({ err: (err as Error).message }, 'backfill: temporary file cleanup failed');
+        }
+      }
     };
     const stats = await (deps.serializeImport ? deps.serializeImport(importArchive) : importArchive());
     deps.logger.info({ ...stats, album: albumName }, 'backfill: import complete');
 
-    if (jid) {
-      // "already in Immich" and "already queued" are kept separate — the
-      // latter is staged but NOT yet uploaded, and folding it into one
-      // "already-synced" counter would tell the operator hundreds of photos
-      // are safe in Immich when they are only sitting in the outbox waiting
-      // on a drain that may be hours behind.
-      const summary =
-        `Backfill queued -> album "${albumName}"\n` +
-        `queued: ${stats.queued}, already in Immich: ${stats.skippedSynced}, ` +
-        `already queued: ${stats.skippedQueued}, non-media: ${stats.skippedType}, ` +
-        `errors: ${stats.errors}\n` +
-        `Uploading to Immich in the background.`;
-      await sock.sendMessage(jid, { text: summary });
-    }
+    // A queued file is on disk, but has not reached Immich yet.
+    summary =
+      `Backfill queued -> album "${albumName}"\n` +
+      `queued: ${stats.queued}, already in Immich: ${stats.skippedSynced}, ` +
+      `already queued: ${stats.skippedQueued}, non-media: ${stats.skippedType}, ` +
+      `errors: ${stats.errors}\n` +
+      `Uploading to Immich in the background.`;
   } catch (err) {
     deps.logger.error({ err: (err as Error).message }, 'backfill: ingest failed');
-    if (jid) await sock.sendMessage(jid, { text: `❌ Backfill failed: ${(err as Error).message}` });
-  } finally {
-    if (tmp) rmSync(tmp, { recursive: true, force: true });
+    summary = `❌ Backfill failed: ${(err as Error).message}`;
+  }
+  if (jid) {
+    try { await sock.sendMessage(jid, { text: summary }); } catch (err) {
+      // Notification failure cannot change an already committed import result.
+      deps.logger.warn({ err: (err as Error).message }, 'backfill: could not send import result');
+    }
   }
   return true;
 }
