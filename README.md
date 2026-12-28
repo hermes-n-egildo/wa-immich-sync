@@ -214,7 +214,9 @@ its message arrives, for example after the bot was off for weeks, the bot asks t
 WhatsApp account to upload it again. That phone must be online and still have the file. The bot
 keeps one minute for recovery, including phone requests, connection waits, retry delays and further
 media downloads, then logs an error and goes on with the next message. A timed-out request is cancelled;
-reconnecting later does not send it again. If a newer group lookup excludes the group while a
+reconnecting later does not send it again. A phone request interrupted by a lost connection resumes
+on the replacement connection within that same minute, including for a backfill ZIP.
+If a newer group lookup excludes the group while a
 download is pending, the bot stops recovery and discards those bytes before queueing an upload.
 
 ## Backfill (older media)
@@ -238,6 +240,7 @@ membership cannot be pulled through the live connection at all. Two reliable opt
 
 ZIP downloads and album lookups proceed independently. Imports write files one at a time,
 without holding up normal photos in the same delivery batch.
+If an import finishes before the connection opens, its summary waits for an open connection.
 The configured backfill JID authorizes ZIP imports only; normal photos in that group still need
 to match `WHITELIST_GROUPS`.
 

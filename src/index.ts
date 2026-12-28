@@ -228,17 +228,30 @@ async function main(): Promise<void> {
   // Messages held back by a connection that was lost are handled after that, and one
   // can take a while. So this uses the current connection, or waits for the next one.
   let connectionGate = createGate();
+  const waitForSocket = async (signal?: AbortSignal): Promise<WASocket> => {
+    while (!currentSock?.ws.isOpen) await connectionGate.wait(signal);
+    return currentSock;
+  };
   const mediaRequests = (allowed: (jid: string) => boolean): MediaRequester & Pick<WASocket, 'sendMessage'> => ({
     updateMediaMessage: async (m, signal, assertActive) => {
-      while (!currentSock?.ws.isOpen) await connectionGate.wait(signal);
-      assertActive();
-      const jid = m.key.remoteJid ?? '';
-      if (!allowed(jid)) {
-        throw new Error('media recovery group is no longer whitelisted');
+      for (;;) {
+        const sock = await waitForSocket(signal);
+        assertActive();
+        const jid = m.key.remoteJid ?? '';
+        if (!allowed(jid)) {
+          throw new Error('media recovery group is no longer whitelisted');
+        }
+        try {
+          return await requestMediaReupload(sock, m, signal, assertActive);
+        } catch (err) {
+          assertActive();
+          // A phone's terminal answer remains final for a ZIP. A lost socket
+          // only interrupts the request: resume within the same recovery budget.
+          if (sock === currentSock && sock.ws.isOpen) throw err;
+        }
       }
-      return requestMediaReupload(currentSock, m, signal, assertActive);
     },
-    sendMessage: (...args) => currentSock!.sendMessage(...args),
+    sendMessage: async (...args) => (await waitForSocket()).sendMessage(...args),
   });
   const requests = mediaRequests((jid) => whitelistJids.has(jid));
   const zipRequests = mediaRequests((jid) => jid === config.backfillGroupJid);
@@ -263,15 +276,17 @@ async function main(): Promise<void> {
     return outcome;
   };
   // Retain unknown-group messages without holding ready messages behind them.
-  // Deferred captures stay sequential so a large initial history batch does not
-  // start every download at once when the first lookup completes.
-  let deferredMediaTail: Promise<void> = Promise.resolve();
-  const captureWhenReady = (m: WAMessage) => {
+  // Keep each delivery's deferred captures sequential without coupling separate
+  // upserts or history events when the first lookup releases them together.
+  const deferredMediaTails = new WeakMap<object, Promise<void>>();
+  const captureWhenReady = (m: WAMessage, delivery: object) => {
     if (groupsReady(m.key?.remoteJid ?? '')) return captureMedia(m);
-    deferredMediaTail = background(deferredMediaTail.then(async () => {
+    const previous = deferredMediaTails.get(delivery) ?? Promise.resolve();
+    const task = background(previous.then(async () => {
       await waitForGroups(m.key?.remoteJid ?? '');
       await captureMedia(m);
     }), 'deferred media process threw');
+    deferredMediaTails.set(delivery, task);
     return Promise.resolve('deferred' as const);
   };
 
@@ -342,7 +357,7 @@ async function main(): Promise<void> {
     updateOutgoing: reactor?.updateOutgoing,
     onLoginFailure: reactor?.pause,
     onCaughtUp: reactor?.caughtUp,
-    onMessage: async (sock, m) => {
+    onMessage: async (sock, m, delivery = m) => {
       noteWaActivity();
       const jid = m.key?.remoteJid ?? '';
 
@@ -364,7 +379,7 @@ async function main(): Promise<void> {
       }
 
       try {
-        await captureWhenReady(m);
+        await captureWhenReady(m, delivery);
       } catch (err) {
         logger.warn({ err: (err as Error).message }, 'live process threw');
       }
@@ -374,7 +389,7 @@ async function main(): Promise<void> {
           const batchTally: Record<string, number> = {};
           for (const m of messages) {
             try {
-              const o = await captureWhenReady(m);
+              const o = await captureWhenReady(m, messages);
               batchTally[o] = (batchTally[o] ?? 0) + 1;
             } catch (err) {
               batchTally.throw = (batchTally.throw ?? 0) + 1;

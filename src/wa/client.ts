@@ -37,8 +37,8 @@ export interface WaClientOptions {
   /** Request WhatsApp history sync on link (enables best-effort backfill). */
   syncFullHistory: boolean;
   logger: Logger;
-  /** Called for every live message (messages.upsert, type 'notify'). */
-  onMessage: (sock: WASocket, m: WAMessage) => Promise<void> | void;
+  /** Called per notify/append message; delivery identifies its sequential batch. */
+  onMessage: (sock: WASocket, m: WAMessage, delivery?: object) => Promise<void> | void;
   /** Called with each batch of synced history messages (messaging-history.set). */
   onHistory?: (sock: WASocket, messages: WAMessage[]) => Promise<void> | void;
   /**
@@ -225,9 +225,10 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
     // window self-heals; dedup (by key, pre-download) skips already-synced ones.
     if (type !== 'notify' && type !== 'append') return;
     if (type === 'append' && quietTimer) waitForQuiet();
+    const delivery = {};
     for (const m of messages) {
       try {
-        await opts.onMessage(sock, m);
+        await opts.onMessage(sock, m, delivery);
       } catch (err) {
         opts.logger.error(err, 'onMessage handler failed');
       }

@@ -4,11 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import AdmZip from 'adm-zip';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { downloadMediaMessage, type BaileysEventMap } from '@whiskeysockets/baileys';
+import { aesEncryptGCM, downloadMediaMessage, hkdf, proto, type BaileysEventMap, type WAMessage } from '@whiskeysockets/baileys';
 import { openDb } from '../src/sync/db.ts';
 
 /** The whole daemon, as `npm start` runs it; only WhatsApp is faked, and Immich is unreachable. */
-const { makeWASocket } = vi.hoisted(() => ({ makeWASocket: vi.fn() }));
+const { makeWASocket, recovery } = vi.hoisted(() => ({ makeWASocket: vi.fn(), recovery: { real: false } }));
 vi.mock('@whiskeysockets/baileys', async (importActual) => ({
   ...(await importActual<typeof import('@whiskeysockets/baileys')>()),
   default: makeWASocket,
@@ -17,12 +17,17 @@ vi.mock('@whiskeysockets/baileys', async (importActual) => ({
 }));
 // Exercise routing through real daemon startup; the bounded protocol response
 // wait itself is covered separately against Baileys' helpers.
-vi.mock('../src/wa/mediaReupload.ts', () => ({
-  requestMediaReupload: (sock: { updateMediaMessage: (m: unknown) => unknown }, m: unknown, signal: AbortSignal) => {
-    signal.throwIfAborted();
-    return sock.updateMediaMessage(m);
-  },
-}));
+vi.mock('../src/wa/mediaReupload.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/wa/mediaReupload.ts')>();
+  return {
+    requestMediaReupload: (...args: Parameters<typeof actual.requestMediaReupload>) => {
+      if (recovery.real) return actual.requestMediaReupload(...args);
+      const [sock, m, signal] = args;
+      signal.throwIfAborted();
+      return (sock as unknown as { updateMediaMessage: (m: WAMessage) => Promise<WAMessage> }).updateMediaMessage(m);
+    },
+  };
+});
 
 const GROUP = '120363000000000000@g.us';
 
@@ -33,16 +38,17 @@ function fakeSockets(groups: (() => Promise<object>)[]) {
     deliver: (events: Partial<BaileysEventMap>) => void;
     updateMediaMessage: ReturnType<typeof vi.fn>;
     sendMessage: ReturnType<typeof vi.fn>;
+    sendNode: ReturnType<typeof vi.fn>;
   }[] = [];
   const groupFetchAllParticipating = vi.fn(async () => groups.shift()!());
   makeWASocket.mockImplementation(() => {
-    const entry = { deliver: () => {}, updateMediaMessage: vi.fn(), sendMessage: vi.fn(async () => undefined) } as unknown as (typeof sockets)[number];
+    const entry = { deliver: () => {}, updateMediaMessage: vi.fn(), sendMessage: vi.fn(async () => undefined), sendNode: vi.fn(async () => {}) } as unknown as (typeof sockets)[number];
     const process = (handler: typeof entry.deliver) => void (entry.deliver = handler);
     entry.ev = Object.assign(new EventEmitter(), { flush: () => {}, process });
     sockets.push(entry);
     const ws = Object.assign(new EventEmitter(), { isOpen: true });
     entry.ev.on('connection.update', ({ connection }) => (ws.isOpen = connection !== 'close'));
-    return { ev: entry.ev, ws, end: () => {}, groupFetchAllParticipating, updateMediaMessage: entry.updateMediaMessage, sendMessage: entry.sendMessage, fetchMessageHistory: vi.fn(async () => undefined) };
+    return { ev: entry.ev, ws, end: () => {}, groupFetchAllParticipating, updateMediaMessage: entry.updateMediaMessage, sendMessage: entry.sendMessage, sendNode: entry.sendNode, authState: { creds: { me: { id: '15550000001:2@s.whatsapp.net' } } }, getMediaHost: () => 'mmg.whatsapp.net', fetchMessageHistory: vi.fn(async () => undefined) };
   });
   return { sockets, groupFetchAllParticipating };
 }
@@ -52,6 +58,7 @@ let signalListeners: Map<'SIGINT' | 'SIGTERM', Set<Function>>;
 let directories: string[];
 beforeEach(() => {
   umask = process.umask();
+  recovery.real = false;
   directories = [];
   signalListeners = new Map((['SIGINT', 'SIGTERM'] as const).map((signal) => [signal, new Set(process.listeners(signal))]));
   vi.resetModules();
@@ -626,5 +633,93 @@ it('releases ZIP import ownership after a malformed archive and deduplicates con
     const replies = JSON.stringify(sockets[0]!.sendMessage.mock.calls);
     expect(replies).toContain('Backfill failed');
     expect(replies).toContain('already queued: 1');
+  } finally { db.close(); }
+});
+
+it.each(['upsert', 'history'])('keeps a separate cold-start %s independent while serializing one deferred batch', async (kind) => {
+  let answer!: (groups: object) => void;
+  let release!: () => void;
+  const { sockets } = fakeSockets([() => new Promise((resolve) => { answer = resolve; })]);
+  const { db, queued } = await startDaemon({ BACKFILL: 'true' });
+  try {
+    await expect.poll(() => sockets.length).toBe(1);
+    sockets[0]!.ev.emit('connection.update', { connection: 'open' });
+    vi.mocked(downloadMediaMessage).mockImplementationOnce(() => new Promise((resolve) => { release = () => resolve(Buffer.from('stalled')); }));
+    sockets[0]!.deliver({ 'messages.upsert': { type: 'append', messages: [
+      ...photo('STALLED')['messages.upsert'].messages,
+      ...photo('SAME_BATCH')['messages.upsert'].messages,
+    ] } });
+    sockets[0]!.deliver(kind === 'upsert' ? photo('INDEPENDENT')
+      : { 'messaging-history.set': { messages: photo('INDEPENDENT')['messages.upsert'].messages } } as BaileysEventMap);
+    answer(group(GROUP, 'Daycare'));
+    await expect.poll(() => typeof release).toBe('function');
+    await expect.poll(queued, { timeout: 500 }).toEqual([`${GROUP}:INDEPENDENT`]);
+    expect(vi.mocked(downloadMediaMessage)).toHaveBeenCalledTimes(2);
+  } finally {
+    release?.();
+    await expect.poll(queued).toHaveLength(3);
+    db.close();
+  }
+});
+
+it.each(['valid', 'invalid'])('sends one %s ZIP result after its first socket opens', async (kind) => {
+  const { sockets } = fakeSockets([async () => group(GROUP, 'Daycare')]);
+  const { db } = await startDaemon({ BACKFILL_GROUP_JID: ZIP_GROUP });
+  try {
+    await expect.poll(() => sockets.length).toBe(1);
+    vi.mocked(downloadMediaMessage).mockResolvedValueOnce(kind === 'valid' ? zipBytes('early') : Buffer.from('broken ZIP'));
+    sockets[0]!.deliver(archive('EARLY_ZIP', 'Explicit'));
+    await expect.poll(() => vi.mocked(downloadMediaMessage).mock.calls.length).toBe(1);
+    if (kind === 'valid') await expect.poll(() => db.prepare('SELECT COUNT(*) FROM outbox').pluck().get()).toBe(1);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(sockets[0]!.sendMessage).not.toHaveBeenCalled();
+    sockets[0]!.ev.emit('connection.update', { connection: 'open' });
+    await expect.poll(() => sockets[0]!.sendMessage.mock.calls.length).toBe(1);
+    const text = JSON.stringify(sockets[0]!.sendMessage.mock.calls);
+    expect(text).toContain(kind === 'valid' ? 'Backfill queued' : 'Backfill failed');
+  } finally { db.close(); }
+});
+
+it.each(['recovered', 'deadline', 'unavailable'])('resumes real ZIP phone recovery across a disconnect (%s)', async (result) => {
+  recovery.real = true;
+  const mediaKey = Buffer.alloc(32, 7);
+  const { sockets } = fakeSockets([async () => group(GROUP, 'Daycare'), async () => group(GROUP, 'Daycare')]);
+  const { db } = await startDaemon({ BACKFILL_GROUP_JID: ZIP_GROUP });
+  try {
+    await expect.poll(() => sockets.length).toBe(1);
+    sockets[0]!.ev.emit('connection.update', { connection: 'open' });
+    vi.mocked(downloadMediaMessage).mockImplementationOnce((async (m, _type, _options, ctx) => {
+      await ctx!.reuploadRequest(m);
+      return zipBytes('recovered ZIP');
+    }) as typeof downloadMediaMessage);
+    const event = archive('EXPIRED', 'Recovered');
+    const message = event['messages.upsert'].messages[0]!;
+    Object.assign(message.message!.documentMessage!, { mediaKey, directPath: '/old', url: 'https://mmg.whatsapp.net/old' });
+    sockets[0]!.deliver(event);
+    await expect.poll(() => sockets[0]!.sendNode.mock.calls.length).toBe(1);
+    sockets[0]!.ev.emit('connection.update', { connection: 'close' });
+    expect(sockets[0]!.ev.listenerCount('messages.media-update')).toBe(0);
+    await expect.poll(() => (pass(1_000), sockets.length)).toBe(2);
+    if (result === 'deadline') await vi.advanceTimersByTimeAsync(61_000);
+    sockets[1]!.ev.emit('connection.update', { connection: 'open' });
+    if (result !== 'deadline') {
+      await expect.poll(() => sockets[1]!.sendNode.mock.calls.length).toBe(1);
+      const iv = Buffer.alloc(12, 3);
+      const retryKey = hkdf(mediaKey, 32, { info: 'WhatsApp Media Retry Notification' });
+      const payload = proto.MediaRetryNotification.encode({
+        result: result === 'recovered' ? proto.MediaRetryNotification.ResultType.SUCCESS : proto.MediaRetryNotification.ResultType.NOT_FOUND,
+        directPath: '/new',
+      }).finish();
+      sockets[1]!.ev.emit('messages.media-update', [{ key: message.key,
+        media: { iv, ciphertext: aesEncryptGCM(payload, retryKey, iv, Buffer.from(message.key.id!)) },
+      }]);
+    }
+    await expect.poll(() => sockets[1]!.sendMessage.mock.calls.length).toBe(1);
+    expect(sockets[0]!.sendMessage).not.toHaveBeenCalled();
+    expect(sockets[1]!.sendNode).toHaveBeenCalledTimes(result === 'deadline' ? 0 : 1);
+    expect(sockets[1]!.ev.listenerCount('messages.media-update')).toBe(0);
+    const count = db.prepare('SELECT COUNT(*) FROM outbox').pluck().get();
+    expect(count).toBe(result === 'recovered' ? 1 : 0);
+    expect(JSON.stringify(sockets[1]!.sendMessage.mock.calls)).toContain(result === 'recovered' ? 'Backfill queued' : 'Backfill failed');
   } finally { db.close(); }
 });
