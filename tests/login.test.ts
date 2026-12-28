@@ -18,6 +18,7 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import Database from 'better-sqlite3';
 import pino from 'pino';
+import { createWaLogger } from '../src/logger.ts';
 import { openDb } from '../src/sync/db.ts';
 import { writeHeartbeat } from '../src/health/heartbeat.ts';
 import { ensureOutboxDirWritable } from '../src/sync/staging.ts';
@@ -52,6 +53,19 @@ const newDir = () => mkdtempSync(join(tmpdir(), 'login-'));
 const mode = (path: string) => statSync(path).mode & 0o777;
 const start = (authDir: string, onMessage: WaClientOptions['onMessage'] = () => {}) =>
   startWaClient({ authDir, syncFullHistory: false, logger, onMessage });
+const makeRepository = (state: AuthenticationState, log = logger) => DEFAULT_CONNECTION_CONFIG.makeSignalRepository({
+  creds: state.creds,
+  keys: addTransactionCapability(state.keys, log, DEFAULT_CONNECTION_CONFIG.transactionOpts),
+}, log);
+const peerBundle = (creds: AuthenticationState['creds']) => ({
+  registrationId: creds.registrationId,
+  identityKey: generateSignalPubKey(creds.signedIdentityKey.public),
+  signedPreKey: {
+    keyId: creds.signedPreKey.keyId,
+    publicKey: generateSignalPubKey(creds.signedPreKey.keyPair.public),
+    signature: creds.signedPreKey.signature,
+  },
+});
 
 /** Save the login data of a linked device, as pairing does. */
 async function pair(dir: string): Promise<number> {
@@ -94,26 +108,13 @@ it('can send with the session records Baileys writes, including after reopening 
   const errors = vi.spyOn(logger, 'error');
   const failed = vi.fn();
   const login = await openLogin(dir, logger, failed);
-  const makeRepository = (state: AuthenticationState) => DEFAULT_CONNECTION_CONFIG.makeSignalRepository({
-    creds: state.creds,
-    keys: addTransactionCapability(state.keys, logger, DEFAULT_CONNECTION_CONFIG.transactionOpts),
-  }, logger);
   const sender = makeRepository(login.state);
   const peer = await openLogin(newDir(), logger, failed);
   const recipient = makeRepository(peer.state);
-  const { creds } = peer.state;
   const jid = '15550000002:1@s.whatsapp.net';
   await sender.injectE2ESession({
     jid,
-    session: {
-      registrationId: creds.registrationId,
-      identityKey: generateSignalPubKey(creds.signedIdentityKey.public),
-      signedPreKey: {
-        keyId: creds.signedPreKey.keyId,
-        publicKey: generateSignalPubKey(creds.signedPreKey.keyPair.public),
-        signature: creds.signedPreKey.signature,
-      },
-    },
+    session: peerBundle(peer.state.creds),
   });
   for (const reopen of [false, true]) {
     const repo = reopen ? makeRepository((await openLogin(dir, logger, failed)).state) : sender;
@@ -123,6 +124,32 @@ it('can send with the session records Baileys writes, including after reopening 
     expect(Buffer.from(received)).toEqual(data);
   }
   expect(errors).not.toHaveBeenCalled();
+  expect(failed).not.toHaveBeenCalled();
+});
+
+it('repairs a malformed JSON session without logging the peer address', async () => {
+  const lines: string[] = [];
+  const waLogger = createWaLogger({ write: (line: string) => { lines.push(line); } });
+  const dir = newDir();
+  const failed = vi.fn();
+  const login = await openLogin(dir, logger, failed);
+  const sender = makeRepository(login.state, waLogger);
+  const peer = await openLogin(newDir(), logger, failed);
+  const recipient = makeRepository(peer.state);
+  const jid = '15550000002:1@s.whatsapp.net';
+  const malformed = { _sessions: { broken: { registrationId: 1, currentRatchet: {}, indexInfo: { closed: -1 } } }, version: 'v1' };
+  const db = openDb(join(dir, 'auth.db'));
+  db.prepare('INSERT INTO signal_keys (type, id, value) VALUES (?, ?, ?)')
+    .run('session', sender.jidToSignalProtocolAddress(jid), JSON.stringify(malformed));
+  db.close();
+
+  await sender.injectE2ESession({ jid, session: peerBundle(peer.state.creds) });
+  const data = Buffer.from('reaction after repair');
+  const sent = await sender.encryptMessage({ jid, data });
+  const received = await recipient.decryptMessage({ jid: '15550000001:1@s.whatsapp.net', ...sent });
+  expect(Buffer.from(received)).toEqual(data);
+  expect(lines.some((line) => JSON.parse(line).msg === 'stored session is unreadable, treating it as absent')).toBe(true);
+  expect(lines.join('')).not.toContain('15550000002');
   expect(failed).not.toHaveBeenCalled();
 });
 

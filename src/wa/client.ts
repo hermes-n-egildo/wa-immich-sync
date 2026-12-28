@@ -6,9 +6,8 @@ import makeWASocket, {
   type WAMessage,
   type WASocket,
 } from '@whiskeysockets/baileys';
-import pino from 'pino';
 import qrcode from 'qrcode-terminal';
-import type { Logger } from '../logger.ts';
+import { createWaLogger, type Logger } from '../logger.ts';
 import { startStallWatchdog } from '../util/stallWatchdog.ts';
 import { backoffDelayMs } from '../util/backoff.ts';
 import { openLogin } from './login.ts';
@@ -101,7 +100,7 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
   process.umask(0o077);
 
   // Keep Baileys' own logging quiet; our app logger handles the useful events.
-  const waLogger = pino({ level: 'warn' });
+  const waLogger = createWaLogger();
 
   // Use the current WhatsApp-web protocol version; a stale one is rejected (405).
   const { version } = await fetchLatestBaileysVersion();
