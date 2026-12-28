@@ -162,7 +162,7 @@ describe('ImmichClient', () => {
 
 
 describe('owned album selection for routed accounts', () => {
-  it.each([404, 410])('resolves a replacement owned album after a cached album returns %s', async (missingStatus) => {
+  it.each([400, 404, 410])('resolves a replacement owned album after a cached album returns %s', async (missingStatus) => {
     let replaced = false;
     const writes: string[] = [];
     const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {

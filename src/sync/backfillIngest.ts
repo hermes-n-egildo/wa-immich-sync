@@ -101,10 +101,16 @@ export async function handleBackfillMessage(
       deps.logger.info('backfill: replay belongs to another destination; ignored');
       return true;
     }
+    // Resolve in parallel with download, persisting the first known album even
+    // if that download fails. A later replay must not select a newer default.
+    const albumReady = (async () => {
+      const resolved = admitted?.albumName ?? (caption || (deps.resolveDefaultAlbum ? await deps.resolveDefaultAlbum() : deps.defaultAlbum));
+      return (messageId ? deps.captures?.claimCapture(messageId, targetId, resolved).albumName : undefined) ?? resolved;
+    })();
+    void albumReady.catch(() => {}); // download can fail before album lookup settles
     const normalized = { key: m.key, message: { documentMessage: found.doc } } as WAMessage;
     const buffer = await mediaDownload(sock, normalized, deps)();
-    const resolvedAlbum = admitted?.albumName ?? (caption || (deps.resolveDefaultAlbum ? await deps.resolveDefaultAlbum() : deps.defaultAlbum));
-    const albumName = (messageId ? deps.captures?.claimCapture(messageId, targetId, resolvedAlbum).albumName : undefined) ?? resolvedAlbum;
+    const albumName = await albumReady;
     const importArchive = async () => {
       const tmp = mkdtempSync(join(tmpdir(), 'wa-backfill-'));
       try {

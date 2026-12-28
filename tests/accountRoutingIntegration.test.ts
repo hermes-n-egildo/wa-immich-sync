@@ -24,11 +24,12 @@ let seen: { key: string; path: string; body: string }[];
 let databases: Database.Database[];
 let visibleAlbums: unknown[]; let denyIdentity: boolean;
 let deletedAlbumKey: string | undefined;
+let missingAlbumStatus: number;
 const routing = (): RoutingConfig => ({ files: [], targets: new Map([['alice', 'alice-key'], ['bob', 'bob-key']]),
   routes: new Map([['111@g.us', { target: 'alice', album: 'Family' }], ['222@g.us', { target: 'bob', album: 'Family' }]]) });
 const config = { whitelist: ['111@g.us', '222@g.us'], mediaTypes: ['image' as const], backfill: false, albumMode: 'per-group' as const };
 beforeEach(async () => {
-  visibleAlbums = []; denyIdentity = false; deletedAlbumKey = undefined;
+  visibleAlbums = []; denyIdentity = false; deletedAlbumKey = undefined; missingAlbumStatus = 404;
   dir = mkdtempSync(join(tmpdir(), 'account-routing-')); databases = []; seen = []; failAlice = false; heldAlice = undefined;
   server = createServer(async (req, res) => {
     const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(Buffer.from(chunk));
@@ -40,7 +41,7 @@ beforeEach(async () => {
       else if (path === '/api/assets') res.end(JSON.stringify({ id: `${key}-asset`, status: 'created' }));
       else if (path === '/api/albums' && req.method === 'GET') res.end(JSON.stringify(visibleAlbums));
       else if (path === '/api/albums') res.end(JSON.stringify({ id: `${key}-album` }));
-      else if (path === `/api/albums/${key}-album/assets` && deletedAlbumKey === key) { res.statusCode = 404; res.end('{}'); }
+      else if (path === `/api/albums/${key}-album/assets` && deletedAlbumKey === key) { res.statusCode = missingAlbumStatus; res.end(JSON.stringify({ message: 'Album not found' })); }
       else if (path === `/api/albums/${key}-album/assets` || path === `/api/albums/${key}-replacement/assets`) res.end(JSON.stringify([{ id: `${key}-asset`, success: true }]));
       else { res.statusCode = 403; res.end('wrong account album'); }
     };
@@ -197,12 +198,12 @@ it('retains media and sends no album writes when the routed key lacks ownership 
   expect(state.outbox.depth()).toBe(0);
 });
 
-it('retries a deleted album using its owned replacement and completes the queued media', async () => {
+it.each([400, 404, 410])('retries a deleted album after HTTP%s using its owned replacement', async (status) => {
   const state = stores(); const { ingest } = ingress(state);
   let clock = 10_000; const worker = drain(state, routing(), () => clock);
   await ingest.ingest(sock, message('111@g.us', 'BEFORE-DELETE'));
   expect((await worker.tick()).uploaded).toBe(1);
-  deletedAlbumKey = 'alice-key';
+  deletedAlbumKey = 'alice-key'; missingAlbumStatus = status;
   visibleAlbums = [{ id: 'bob-key-album', albumName: 'Family', ownerId: 'bob-key-user' },
     { id: 'alice-key-replacement', albumName: 'Family', ownerId: 'alice-key-user' }];
   await ingest.ingest(sock, message('111@g.us', 'AFTER-DELETE')); clock = 20_000;

@@ -98,11 +98,18 @@ async function main(): Promise<void> {
   if (routing) outbox.enableRoutedPolicy();
   // The original default owner survives config rollback; so must its owned-
   // album checks and redirect refusal. Other target IDs stay unavailable.
-  const clientRouting = routing ?? (outbox.routedPolicyRequired ? {
-    files: [], routes: new Map(), targets: new Map([['default', immichApiKey]]),
-  } : undefined);
-  const registry = clientRouting ? new TargetRegistry(immichUrl, clientRouting) : undefined;
-  const immich = registry ? undefined : new ImmichClient({ baseUrl: immichUrl, apiKey: immichApiKey });
+  let registry = routing ? new TargetRegistry(immichUrl, routing) : undefined;
+  const legacyImmich = routing ? undefined : new ImmichClient({ baseUrl: immichUrl, apiKey: immichApiKey });
+  const getImmich = (targetId: string): ImmichClient => {
+    // A routed CLI can enable policy while an env-only daemon is running.
+    // Its marker commits before its rows, so read it before each attempt.
+    if (!registry && outbox.routedPolicyRequired) registry = new TargetRegistry(immichUrl, {
+      files: [], routes: new Map(), targets: new Map([['default', immichApiKey]]),
+    });
+    if (registry) return registry.get(targetId);
+    if (targetId === 'default' && legacyImmich) return legacyImmich;
+    throw new Error('Queued target is not configured; upload retained');
+  };
   const alertStore = new AlertStore(db);
 
   // A crash between staging a file and inserting its row leaves an orphan.
@@ -161,8 +168,7 @@ async function main(): Promise<void> {
   });
   const drainSettings = getDrainSettings();
   const drain = startDrain({
-    immich,
-    getImmich: registry ? (id) => registry.get(id) : undefined,
+    getImmich,
     outbox,
     logger,
     ...drainSettings,

@@ -153,19 +153,22 @@ export class ImmichClient {
       body: JSON.stringify({ ids: [assetId] }),
     });
     if (!res.ok) {
-      if (res.status === 404 || res.status === 410) {
-        // Keep the recorded name, but resolve it again (including ownership)
-        // on the next queued attempt after a definitively missing album.
-        for (const [name, cachedId] of this.albumCache) if (cachedId === albumId) this.albumCache.delete(name);
-      }
+      this.forgetAlbum(albumId);
       throw new Error(`Immich add-to-album failed (${res.status}): ${await safeText(res)}`);
     }
     // Immich also answers 200 when it refuses the asset; the reason is per asset.
     const results = (await res.json()) as { id?: string; success?: boolean; error?: string }[];
     const result = Array.isArray(results) ? results.find((r) => r.id === assetId) : undefined;
     if (!result?.success && result?.error !== 'duplicate') {
+      this.forgetAlbum(albumId);
       throw new Error(`Immich did not add the asset to the album: ${result?.error ?? 'no result for it'}`);
     }
+  }
+
+  private forgetAlbum(albumId: string): void {
+    // Missing albums return different statuses across Immich versions (v2:
+    // 400). Re-resolve the recorded name/ownership after any filing refusal.
+    for (const [name, cachedId] of this.albumCache) if (cachedId === albumId) this.albumCache.delete(name);
   }
 }
 

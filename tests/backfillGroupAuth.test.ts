@@ -1,6 +1,7 @@
-import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { execFileSync } from 'node:child_process';
 import AdmZip from 'adm-zip';
 import Database from 'better-sqlite3';
 import type { WAMessage } from '@whiskeysockets/baileys';
@@ -266,15 +267,25 @@ it('keeps a replayed ZIP submission with its original account and permits a fres
   finally { db.close(); }
 });
 
-it('pins an already-resolved legacy ZIP album before download, including replay after routing enablement', async () => {
+it.each(['before', 'during', 'after-failure'])('pins a legacy ZIP album resolved %s download, including replay after routing enablement', async (lookupOrder) => {
   vi.stubEnv('BACKFILL_GROUP_JID', APPROVED);
-  mocks.download.mockRejectedValueOnce(new Error('synthetic download failure'));
+  let failDownload!: (err: Error) => void;
+  mocks.download.mockImplementationOnce(() => new Promise((_, reject) => { failDownload = reject; }));
   await import('../src/index.ts'); await vi.waitFor(() => expect(mocks.startWaClient).toHaveBeenCalledOnce());
   const opts = mocks.startWaClient.mock.calls[0]![0];
   const sock = fakeSock([{ id: '111@g.us', subject: 'Original album' }, { id: APPROVED, subject: 'ZIP' }]);
-  await opts.onReady(sock);
+  if (lookupOrder === 'before') await opts.onReady(sock);
   const message = zipMessage(APPROVED); delete message.message!.documentMessage!.caption;
-  await opts.onMessage(sock, message); await vi.waitFor(() => expect(sock.sendMessage).toHaveBeenCalledOnce());
+  await opts.onMessage(sock, message); await vi.waitFor(() => expect(failDownload).toBeTypeOf('function'));
+  if (lookupOrder === 'during') await opts.onReady(sock);
+  failDownload(new Error('synthetic download failure'));
+  // The failed ZIP summary itself waits for an open connection, so let the
+  // rejection settle before opening it instead of waiting for that summary.
+  if (lookupOrder === 'after-failure') {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await opts.onReady(sock);
+  }
+  await vi.waitFor(() => expect(sock.sendMessage).toHaveBeenCalledOnce());
   const firstDb = new Database(dbPath, { readonly: true });
   try { expect(firstDb.prepare('SELECT target_id, album_name FROM wa_capture_destinations').get()).toEqual({ target_id: 'default', album_name: 'Original album' }); }
   finally { firstDb.close(); }
@@ -292,7 +303,8 @@ it('pins an already-resolved legacy ZIP album before download, including replay 
   try { expect(db.prepare('SELECT album_name FROM outbox').get()).toEqual({ album_name: 'Original album' }); } finally { db.close(); }
 });
 
-it.each(['owned-after-rollback', 'redirect-after-rollback', 'never-routed-legacy'])('preserves default-account policy: %s', async (mode) => {
+it.each(['owned-after-rollback', 'redirect-after-rollback', 'never-routed-legacy', 'owned-live-cli', 'redirect-live-cli'])('preserves default-account policy: %s', async (mode) => {
+  const liveCli = mode.endsWith('live-cli');
   const received: string[] = []; const writes: string[] = [];
   const sink = createServer((req, res) => { received.push(req.url!); req.resume(); res.end('{}'); });
   sink.listen(0, '127.0.0.1'); await once(sink, 'listening');
@@ -300,7 +312,7 @@ it.each(['owned-after-rollback', 'redirect-after-rollback', 'never-routed-legacy
     for await (const _chunk of req) { /* drain synthetic request */ }
     res.setHeader('content-type', 'application/json');
     if (req.url === '/api/assets') {
-      if (mode === 'redirect-after-rollback') res.writeHead(307, { location: `http://127.0.0.1:${(sink.address() as { port: number }).port}/capture` }).end();
+      if (mode.startsWith('redirect')) res.writeHead(307, { location: `http://127.0.0.1:${(sink.address() as { port: number }).port}/capture` }).end();
       else res.end(JSON.stringify({ id: 'asset', status: 'created' }));
     } else if (req.url === '/api/users/me') res.end(JSON.stringify({ id: 'original-owner' }));
     else if (req.url === '/api/albums') res.end(JSON.stringify([
@@ -312,23 +324,32 @@ it.each(['owned-after-rollback', 'redirect-after-rollback', 'never-routed-legacy
   origin.listen(0, '127.0.0.1'); await once(origin, 'listening');
   vi.stubEnv('IMMICH_URL', `http://127.0.0.1:${(origin.address() as { port: number }).port}`);
   vi.stubEnv('BACKFILL_GROUP_JID', APPROVED);
+  const file = join(dir, 'routing.json');
   if (mode !== 'never-routed-legacy') {
     writeFileSync(join(dir, 'key'), 'test-key', { mode: 0o600 });
-    const file = join(dir, 'routing.json');
     writeFileSync(file, JSON.stringify({ version: 1, targets: { default: { apiKeyFile: 'key' } }, routes: { [APPROVED]: { target: 'default', backfill: true } } }));
-    vi.stubEnv('IMMICH_ROUTING_FILE', file);
+    if (!liveCli) vi.stubEnv('IMMICH_ROUTING_FILE', file);
   }
+  if (liveCli) vi.stubEnv('DRAIN_INTERVAL_MS', '20');
   try {
     await import('../src/index.ts'); await vi.waitFor(() => expect(mocks.startWaClient).toHaveBeenCalledOnce());
     const opts = mocks.startWaClient.mock.calls[0]![0]; const sock = fakeSock([{ id: APPROVED, subject: 'ZIP' }]);
-    await opts.onReady(sock); await opts.onMessage(sock, zipMessage(APPROVED));
-    await vi.waitFor(() => expect(sock.sendMessage).toHaveBeenCalledOnce());
-    await stopDaemons(); vi.resetModules(); vi.stubEnv('IMMICH_ROUTING_FILE', '');
-    await import('../src/index.ts'); await vi.waitFor(() => expect(mocks.startWaClient).toHaveBeenCalledTimes(2));
+    await opts.onReady(sock);
+    if (liveCli) {
+      const folder = join(dir, 'export'); mkdirSync(folder); writeFileSync(join(folder, 'p.jpg'), 'synthetic CLI media');
+      execFileSync(process.execPath, [resolve('node_modules/tsx/dist/cli.mjs'), 'scripts/import-export.ts', folder, '--target', 'default', '--album', 'Sender Album'],
+        { env: { ...process.env, IMMICH_ROUTING_FILE: file }, timeout: 10_000 });
+      expect(mocks.startWaClient).toHaveBeenCalledOnce();
+    } else {
+      await opts.onMessage(sock, zipMessage(APPROVED));
+      await vi.waitFor(() => expect(sock.sendMessage).toHaveBeenCalledOnce());
+      await stopDaemons(); vi.resetModules(); vi.stubEnv('IMMICH_ROUTING_FILE', '');
+      await import('../src/index.ts'); await vi.waitFor(() => expect(mocks.startWaClient).toHaveBeenCalledTimes(2));
+    }
     const db = new Database(dbPath, { readonly: true });
     try {
-      if (mode === 'redirect-after-rollback') {
-        await vi.waitFor(() => expect(db.prepare('SELECT attempts FROM outbox').get()).toEqual({ attempts: 1 }));
+      if (mode.startsWith('redirect')) {
+        await vi.waitFor(() => expect((db.prepare('SELECT attempts FROM outbox').get() as { attempts: number } | undefined)?.attempts).toBeGreaterThanOrEqual(1));
         expect(received).toEqual([]); expect(db.prepare('SELECT COUNT(*) AS n FROM synced').get()).toEqual({ n: 0 });
       } else {
         await vi.waitFor(() => expect(db.prepare('SELECT COUNT(*) AS n FROM synced').get()).toEqual({ n: 1 }));

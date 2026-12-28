@@ -302,6 +302,8 @@ env-only mode uses the original `default` key with owned-album verification,
 redirect refusal and bounded requests. Keep the same original owner/server and
 all five routed key permissions, including `user.read`, after that config rollback.
 Databases that have never enabled routing keep the legacy client behavior.
+The daemon checks this policy before each queued attempt, including when a
+routed CLI import enables it while an env-only daemon is already running.
 Existing login data is unchanged by this migration.
 
 Old folder/ZIP imports store content digests without a WhatsApp submission ID.
