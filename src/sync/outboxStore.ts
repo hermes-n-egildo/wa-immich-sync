@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import { CaptureStore } from './captureStore.ts';
 import { migrateTargets } from './targetSchema.ts';
 
 /** A unit of work: media already on disk, not yet accepted by Immich. */
@@ -61,6 +62,7 @@ function toRow(r: RawRow): OutboxRow {
  */
 export class OutboxStore {
   private lastTarget = '';
+  private readonly captures: CaptureStore;
   constructor(private readonly db: Database.Database) {
     migrateTargets(this.db);
     this.db.exec(`
@@ -83,31 +85,41 @@ export class OutboxStore {
       CREATE INDEX IF NOT EXISTS idx_outbox_message ON outbox(source, message_id);
       CREATE INDEX IF NOT EXISTS idx_outbox_ready ON outbox(target_id, next_try_at, created_at);
     `);
+    this.captures = new CaptureStore(db);
+  }
+
+  getCapture(messageId: string) { return this.captures.get(messageId); }
+
+  claimCapture(messageId: string, targetId: string, albumName?: string) {
+    return this.captures.claim(messageId, targetId, albumName);
   }
 
   enqueue(item: NewOutboxItem): void {
-    this.db
-      .prepare(
-        // ON CONFLICT rather than OR IGNORE: re-enqueuing a known message is a
-        // no-op, but a NOT NULL violation must still throw. OR IGNORE would
-        // swallow it and silently drop media already staged on disk.
-        `INSERT INTO outbox
-           (target_id, message_id, group_jid, album_name, file_path, file_name, mime_type,
-            captured_at, attempts, last_error, created_at, next_try_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, 0)
-         ON CONFLICT(target_id, source, message_id) DO NOTHING`,
-      )
-      .run(
-        item.targetId ?? 'default',
-        item.messageId,
-        item.groupJid,
-        item.albumName,
-        item.filePath,
-        item.fileName,
-        item.mimeType,
-        item.capturedAt,
-        item.createdAt,
-      );
+    this.db.transaction(() => {
+      this.db
+        .prepare(
+          // ON CONFLICT rather than OR IGNORE: re-enqueuing a known message is a
+          // no-op, but a NOT NULL violation must still throw. OR IGNORE would
+          // swallow it and silently drop media already staged on disk.
+          `INSERT INTO outbox
+             (target_id, message_id, group_jid, album_name, file_path, file_name, mime_type,
+              captured_at, attempts, last_error, created_at, next_try_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, 0)
+           ON CONFLICT(target_id, source, message_id) DO NOTHING`,
+        )
+        .run(
+          item.targetId ?? 'default',
+          item.messageId,
+          item.groupJid,
+          item.albumName,
+          item.filePath,
+          item.fileName,
+          item.mimeType,
+          item.capturedAt,
+          item.createdAt,
+        );
+      if (item.groupJid.endsWith('@g.us')) this.captures.claim(item.messageId, item.targetId ?? 'default', item.albumName);
+    }).immediate();
   }
 
   /** Live history must not recapture an existing WhatsApp message under a new owner. */
@@ -119,16 +131,16 @@ export class OutboxStore {
     return this.db.prepare("SELECT 1 FROM outbox WHERE message_id = ? AND target_id = ? AND source = 'whatsapp'").get(messageId, targetId) !== undefined;
   }
 
-  due(now: number, limit: number): OutboxRow[] {
+  due(now: number, limit: number, excludedTargets: readonly string[] = []): OutboxRow[] {
     // SQLite reads a negative LIMIT as unbounded; clamp so a misconfigured
     // batch size cannot pull the entire queue into memory.
     const batch = Math.max(0, Math.trunc(limit));
     const rows = this.db
       .prepare(`SELECT * FROM (
         SELECT *, ROW_NUMBER() OVER (PARTITION BY target_id ORDER BY created_at, message_id) AS turn
-        FROM outbox WHERE next_try_at <= ?
+        FROM outbox WHERE next_try_at <= ? ${excludedTargets.length ? `AND target_id NOT IN (${excludedTargets.map(() => '?').join(',')})` : ''}
       ) ORDER BY turn, CASE WHEN target_id > ? THEN 0 ELSE 1 END, target_id LIMIT ?`)
-      .all(now, this.lastTarget, batch) as RawRow[];
+      .all(now, ...excludedTargets, this.lastTarget, batch) as RawRow[];
     if (rows.length) this.lastTarget = rows[rows.length - 1]!.target_id;
     return rows.map(toRow);
   }

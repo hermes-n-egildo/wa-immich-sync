@@ -143,11 +143,9 @@ export function startDrain(deps: DrainDeps) {
   const maxDropsPerTick = deps.maxDropsPerTick ?? 5;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
-  // Re-entrancy guard (M3): a tick kicked off by ingest could otherwise
-  // overlap the timer's own tick, and both would upload the same rows —
-  // fs.openAsBlob() does not hold the fd, so one tick can hold a blob open
-  // for a file the other has already unlinked.
-  let inFlight: Promise<DrainTally> | null = null;
+  // One worker owns each account's staged files. Scanning remains independent
+  // so new work for idle accounts is not held behind another account's HTTP wait.
+  const activeTargets = new Map<string, Promise<void>>();
 
   function deferRow(row: OutboxRow, at: number, err: unknown, tally: DrainTally): void {
     const message = deps.getImmich ? 'Target upload unavailable; queued for retry' : errMessage(err);
@@ -175,6 +173,7 @@ export function startDrain(deps: DrainDeps) {
 
   async function tickAt(at: number): Promise<DrainTally> {
     const tally: DrainTally = { uploaded: 0, deferred: 0, dropped: 0 };
+    if (stopped) return tally;
 
     const processRows = async (rows: OutboxRow[]) => {
       for (const row of rows) {
@@ -260,48 +259,40 @@ export function startDrain(deps: DrainDeps) {
       }
     };
     const groups = new Map<string, OutboxRow[]>();
-    for (const row of deps.outbox.due(at, deps.batchSize)) {
+    for (const row of deps.outbox.due(at, deps.batchSize, [...activeTargets.keys()])) {
       const target = row.targetId ?? 'default';
+      if (activeTargets.has(target)) continue;
       const rows = groups.get(target) ?? [];
       rows.push(row);
       groups.set(target, rows);
     }
     // Separate targets progress concurrently, each with a bounded HTTP request.
-    await Promise.all([...groups.values()].map(processRows));
+    const started: Promise<void>[] = [];
+    for (const [target, rows] of groups) {
+      const worker = processRows(rows).finally(() => activeTargets.delete(target));
+      activeTargets.set(target, worker);
+      started.push(worker);
+    }
+    await Promise.all(started);
     return tally;
   }
 
-  function tick(): Promise<DrainTally> {
-    if (inFlight) return inFlight;
-    const run = tickAt(now()).finally(() => {
-      inFlight = null;
-    });
-    inFlight = run;
-    return run;
-  }
+  function tick(): Promise<DrainTally> { return tickAt(now()); }
 
   function loop(): void {
     if (stopped) return;
-    void tick()
-      .catch((err) => {
-        deps.logger.error({ err: errMessage(err) }, 'drain tick failed');
-      })
-      .finally(() => {
-        if (!stopped) timer = setTimeout(loop, intervalMs);
-      });
+    void tick().catch((err) => {
+      deps.logger.error({ err: errMessage(err) }, 'drain tick failed');
+    });
+    // Schedule from the scan, not from completion of its slowest account.
+    timer = setTimeout(loop, intervalMs);
   }
 
   function stop(): Promise<void> {
     stopped = true;
     if (timer) clearTimeout(timer);
     timer = null;
-    if (!inFlight) return Promise.resolve();
-    // Swallow rejection here too — a failing in-flight tick must not turn a
-    // clean shutdown into an unhandled rejection or a non-zero exit.
-    return inFlight.then(
-      () => undefined,
-      () => undefined,
-    );
+    return Promise.allSettled([...activeTargets.values()]).then(() => undefined);
   }
 
   if (deps.autoStart !== false) timer = setTimeout(loop, intervalMs);

@@ -21,7 +21,7 @@ export interface IngestDeps {
   config: AppConfig;
   routes?: ReadonlyMap<string, AccountRoute>;
   dedup: Pick<DedupStore, 'hasAnyTarget'>;
-  outbox: Pick<OutboxStore, 'has' | 'hasAnyTarget' | 'enqueue'>;
+  outbox: Pick<OutboxStore, 'has' | 'hasAnyTarget' | 'enqueue' | 'getCapture' | 'claimCapture'>;
   /** Directory staged media is written to. */
   outboxDir: string;
   logger: IngestLogger;
@@ -104,7 +104,8 @@ export function createIngest(deps: IngestDeps) {
     // Dedup BEFORE downloading. History/append batches replay already-handled
     // messages; downloading them first wastes bandwidth and hammers WhatsApp.
     const rawId = m.key?.id ?? '';
-    if (rawId && known(`${jid}:${rawId}`)) {
+    const previous = rawId ? deps.outbox.getCapture(`${jid}:${rawId}`) : undefined;
+    if (rawId && (known(`${jid}:${rawId}`) || (previous && previous.targetId !== targetId))) {
       deps.logger.debug?.({ messageId: `${jid}:${rawId}` }, 'dedup skip (pre-download)');
       return 'skipped-dedup';
     }
@@ -150,6 +151,8 @@ export function createIngest(deps: IngestDeps) {
       }
 
       try {
+        const destination = deps.outbox.claimCapture(item.messageId, targetId, route?.album ?? albumNameFor(group));
+        if (destination.targetId !== targetId) return 'skipped-dedup';
         // Bytes to disk FIRST, row second. A crash between the two leaves an
         // orphan file (swept at startup), never a row without its media.
         //
@@ -181,7 +184,7 @@ export function createIngest(deps: IngestDeps) {
             ...(deps.routes ? { targetId } : {}),
             messageId: item.messageId,
             groupJid: item.groupJid,
-            albumName: route?.album ?? albumNameFor(group),
+            albumName: destination.albumName!,
             filePath,
             fileName: item.fileName,
             mimeType: item.mimeType,

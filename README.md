@@ -263,7 +263,12 @@ members have agreed to the configured destination.
 
 Queued rows remember their target and album, so editing a group route cannot
 redirect an existing upload. Replayed live history already captured for any target
-is skipped; new messages follow the current route. Explicit ZIP/folder imports
+is skipped; new messages follow the current route. Durable destination receipts
+survive terminal staged-file drops: a dropped live message can only be recaptured
+when its group again selects its original owner, retaining its original album.
+Replayed ZIP submissions also retain their first destination and album; send a
+fresh ZIP message to intentionally import the same content for another owner.
+Explicit ZIP/folder imports
 remain deduplicated per target. Each target has its own credentials and album cache;
 a rejected/missing account retains its files and retries without blocking healthy
 accounts. `npm run status` includes pending and synced counts by target.
@@ -293,10 +298,11 @@ The same imported bytes can be queued independently for different accounts;
 deduplication and staged files are scoped to the selected target. Legacy config
 without `IMMICH_ROUTING_FILE` keeps working with its original defaults.
 
-Do not roll back to an older binary against a database containing multiple
-accounts: older versions do not understand their identities. Keep the current
-binary when reverting routing configuration, or restore a consistent media
-DB/outbox backup made before migration while stopped. Never restore old WhatsApp
+Every binary downgrade after this schema migration requires restoring a consistent
+pre-migration media DB/outbox backup while stopped, even when only `default`
+exists and routing was never enabled. Older binaries cannot write the new
+composite keys. Keep the current binary when reverting only routing configuration.
+Never restore old WhatsApp
 login data; it advances independently.
 
 ## Media that arrives late

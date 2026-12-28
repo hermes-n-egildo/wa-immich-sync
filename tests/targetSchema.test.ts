@@ -23,6 +23,8 @@ it('migrates original tables together without changing staged paths, retries or 
     expect(dedup.has('111@g.us:old', 'alice')).toBe(false);
     const rows = outbox.due(100, 5);
     expect(rows[0]).toMatchObject({ filePath: '/saved/file', attempts: 3, lastError: 'failure', nextTryAt: 45 });
+    expect(outbox.getCapture('111@g.us:pending')).toEqual({ targetId: 'default', albumName: 'Family' });
+    expect(outbox.getCapture('111@g.us:old')).toEqual({ targetId: 'default', albumName: null });
     expect(db.prepare('SELECT target_id, source FROM synced').get()).toEqual({ target_id: 'default', source: 'whatsapp' });
     new DedupStore(db); new OutboxStore(db);
     expect(outbox.depth()).toBe(1); expect(dedup.count()).toBe(1);
@@ -61,5 +63,31 @@ it('rotates fair due selection even when the batch size is one and a target has 
     for (const targetId of ['alice', 'bob']) for (let i = 0; i < 10; i++) outbox.enqueue({ targetId, messageId: String(i), groupJid: '111@g.us',
       albumName: '', filePath: 'file', fileName: 'p', mimeType: 'image/jpeg', capturedAt: 1, createdAt: targetId === 'alice' ? 1 : 100 });
     expect(Array.from({ length: 4 }, () => outbox.due(200, 1)[0]!.targetId)).toEqual(['alice', 'bob', 'alice', 'bob']);
+  } finally { db.close(); }
+});
+
+
+it('retains the first destination and resolved album when receipts are claimed again or media rows disappear', () => {
+  const db = openDb(':memory:');
+  try {
+    new DedupStore(db); let outbox = new OutboxStore(db);
+    expect(outbox.claimCapture('111@g.us:ZIP', 'alice')).toEqual({ targetId: 'alice', albumName: null });
+    expect(outbox.claimCapture('111@g.us:ZIP', 'bob', 'wrong')).toEqual({ targetId: 'alice', albumName: null });
+    expect(outbox.claimCapture('111@g.us:ZIP', 'alice', 'Original')).toEqual({ targetId: 'alice', albumName: 'Original' });
+    expect(outbox.claimCapture('111@g.us:ZIP', 'alice', 'Changed')).toEqual({ targetId: 'alice', albumName: 'Original' });
+    db.prepare('DELETE FROM outbox').run(); db.prepare('DELETE FROM synced').run();
+    outbox = new OutboxStore(db);
+    expect(outbox.getCapture('111@g.us:ZIP')).toEqual({ targetId: 'alice', albumName: 'Original' });
+  } finally { db.close(); }
+});
+
+it('excludes active targets before limiting a drain batch', () => {
+  const db = openDb(':memory:');
+  try {
+    new DedupStore(db); const outbox = new OutboxStore(db);
+    for (const targetId of ['alice', 'bob']) outbox.enqueue({ targetId, messageId: targetId, groupJid: 'import',
+      albumName: '', filePath: 'file', fileName: 'p', mimeType: 'image/jpeg', capturedAt: 1, createdAt: 1 });
+    expect(outbox.due(100, 1, ['alice']).map((r) => r.targetId)).toEqual(['bob']);
+    expect(outbox.getCapture('bob')).toBeUndefined();
   } finally { db.close(); }
 });

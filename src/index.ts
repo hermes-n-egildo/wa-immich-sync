@@ -408,6 +408,7 @@ async function main(): Promise<void> {
         const admittedAlbum = routing ? Promise.resolve(zipRoute?.album ?? config.singleAlbumName ?? 'WhatsApp Backfill')
           : backfillAlbumKnown ? Promise.resolve(backfillDefaultAlbum) : firstBackfillAlbum;
         background(handleBackfillMessage(zipRequests, m, {
+          captures: outbox,
           outbox,
           dedup,
           outboxDir,
@@ -498,8 +499,8 @@ async function main(): Promise<void> {
   });
 
   // How long a graceful shutdown is given before it's forced. drain.stop()
-  // waits out a whole in-flight tick — up to batchSize (10) sequential
-  // uploads with no per-row timeout — so an unbounded wait here has no upper
+  // waits for all active account workers; legacy clients have no per-request
+  // timeout, so an unbounded wait here has no upper
   // bound either. docker-compose.yml sets stop_grace_period well above this
   // so Docker's SIGKILL budget is never the tighter constraint.
   const GRACEFUL_SHUTDOWN_TIMEOUT_MS = 8_000;

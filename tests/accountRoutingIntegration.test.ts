@@ -191,3 +191,38 @@ it('retains media and sends no album writes when the routed key lacks ownership 
   expect((await worker.tickAt(20_000)).uploaded).toBe(1);
   expect(state.outbox.depth()).toBe(0);
 });
+
+
+it('keeps a dropped live capture bound to its original owner and album across restart', async () => {
+  let state = stores(); await ingress(state).ingest.ingest(sock, message('111@g.us', 'DROPPED'));
+  rmSync(state.outbox.allFilePaths()[0]!);
+  for (let i = 0; i < 3; i++) state.outbox.defer('111@g.us:DROPPED', 'missing', 0, 'alice');
+  expect((await drain(state).tickAt(10_000)).dropped).toBe(1);
+  state.db.close(); state = stores();
+  const changed = routing(); (changed.routes as Map<string, { target: string }>).set('111@g.us', { target: 'bob' });
+  const replay = ingress(state, changed);
+  expect(await replay.ingest.ingest(sock, message('111@g.us', 'DROPPED'))).toBe('skipped-dedup');
+  expect(replay.extract).not.toHaveBeenCalled();
+  expect(state.outbox.depth()).toBe(0);
+  // Restoring the original owner's route permits recovery, retaining its original album.
+  const restored = routing(); (restored.routes as Map<string, { target: string; album?: string }>).set('111@g.us', { target: 'alice', album: 'Changed' });
+  expect(await ingress(state, restored).ingest.ingest(sock, message('111@g.us', 'DROPPED'))).toBe('queued');
+  expect(state.outbox.due(20_000, 10)[0]?.albumName).toBe('Family');
+  expect((await drain(state, restored).tickAt(20_000)).uploaded).toBe(1);
+  expect(seen.filter((r) => r.path === '/api/assets').map((r) => r.key)).toEqual(['alice-key']);
+});
+
+it.each([1, 10])('schedules later healthy work while another target is stalled (batch %s)', async (batchSize) => {
+  const state = stores(); const { ingest } = ingress(state);
+  await ingest.ingest(sock, message('111@g.us', 'HOLD-ALICE'));
+  const registry = new TargetRegistry(url, routing());
+  const worker = startDrain({ outbox: state.outbox, getImmich: (id) => registry.get(id), logger, batchSize,
+    baseBackoffMs: 10, maxBackoffMs: 100, intervalMs: 20 });
+  try {
+    await vi.waitFor(() => expect(heldAlice).toBeTypeOf('function'));
+    await ingest.ingest(sock, message('222@g.us', 'LATE-BOB'));
+    await vi.waitFor(() => expect(state.dedup.has('222@g.us:LATE-BOB', 'bob')).toBe(true), { timeout: 1000, interval: 10 });
+    expect(state.outbox.has('111@g.us:HOLD-ALICE', 'alice')).toBe(true);
+    expect(seen.filter((r) => r.key === 'alice-key' && r.path === '/api/assets')).toHaveLength(1);
+  } finally { heldAlice?.(); heldAlice = undefined; await worker.stop(); }
+});

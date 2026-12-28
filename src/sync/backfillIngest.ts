@@ -18,6 +18,7 @@ type IngestLogger = {
 
 export interface BackfillIngestDeps extends DownloadDeps {
   targetId?: string;
+  captures?: Pick<OutboxStore, 'claimCapture'>;
   outbox: Pick<OutboxStore, 'has' | 'enqueue'>;
   dedup: Pick<DedupStore, 'has'>;
   outboxDir: string;
@@ -80,11 +81,23 @@ export async function handleBackfillMessage(
   const fileName: string = found.doc.fileName ?? 'archive.zip';
   deps.logger.info({ fileName }, 'backfill: zip received, downloading');
 
+  const targetId = deps.targetId ?? 'default';
+  const messageId = m.key.id ? `${jid}:${m.key.id}` : undefined;
+  if (deps.captures && !messageId) {
+    deps.logger.warn('backfill: ZIP without a stable message id ignored');
+    return true;
+  }
   let summary: string;
   try {
+    const admitted = messageId ? deps.captures?.claimCapture(messageId, targetId) : undefined;
+    if (admitted && admitted.targetId !== targetId) {
+      deps.logger.info('backfill: replay belongs to another destination; ignored');
+      return true;
+    }
     const normalized = { key: m.key, message: { documentMessage: found.doc } } as WAMessage;
     const buffer = await mediaDownload(sock, normalized, deps)();
-    const albumName = caption || (deps.resolveDefaultAlbum ? await deps.resolveDefaultAlbum() : deps.defaultAlbum);
+    const resolvedAlbum = admitted?.albumName ?? (caption || (deps.resolveDefaultAlbum ? await deps.resolveDefaultAlbum() : deps.defaultAlbum));
+    const albumName = (messageId ? deps.captures?.claimCapture(messageId, targetId, resolvedAlbum).albumName : undefined) ?? resolvedAlbum;
     const importArchive = async () => {
       const tmp = mkdtempSync(join(tmpdir(), 'wa-backfill-'));
       try {

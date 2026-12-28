@@ -57,8 +57,10 @@ function fakeSock(groups: Array<{ id: string; subject: string }>) {
 
 let dir: string;
 let dbPath: string;
+let originalListeners: Map<'SIGINT' | 'SIGTERM', Set<(...args: any[]) => void>>;
 
 beforeEach(() => {
+  originalListeners = new Map((['SIGINT', 'SIGTERM'] as const).map((signal) => [signal, new Set(process.listeners(signal))]));
   dir = mkdtempSync(join(tmpdir(), 'wa-backfill-auth-'));
   dbPath = join(dir, 'synced.db');
   vi.resetModules();
@@ -78,7 +80,18 @@ beforeEach(() => {
   vi.stubEnv('LOG_LEVEL', 'silent');
 });
 
-afterEach(() => {
+afterEach(async () => {
+  const handlers = process.listeners('SIGTERM').filter((handler) => !originalListeners.get('SIGTERM')!.has(handler));
+  const exit = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
+  try {
+    for (const handler of handlers) handler('SIGTERM');
+    if (handlers.length) await vi.waitFor(() => expect(exit).toHaveBeenCalledTimes(handlers.length));
+  } finally {
+    exit.mockRestore();
+    for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+      for (const handler of process.listeners(signal)) if (!originalListeners.get(signal)!.has(handler)) process.off(signal, handler);
+    }
+  }
   vi.unstubAllEnvs();
   rmSync(dir, { recursive: true, force: true });
 });
@@ -215,4 +228,34 @@ it('retains a failed routed ZIP recovery as an import failure without queueing o
   expect(sock.sendMessage.mock.calls[0]).toEqual(expect.arrayContaining([APPROVED, expect.objectContaining({ text: expect.stringContaining('the phone could not upload') })]));
   const db = new Database(dbPath, { readonly: true });
   try { expect(db.prepare('SELECT COUNT(*) AS n FROM outbox').get()).toEqual({ n: 0 }); } finally { db.close(); }
+});
+
+
+it('keeps a replayed ZIP submission with its original account and permits a fresh submission for a new owner', async () => {
+  for (const id of ['alice', 'bob']) writeFileSync(join(dir, id), `${id}-key`, { mode: 0o600 });
+  const file = join(dir, 'routing.json');
+  const route = (target: string) => writeFileSync(file, JSON.stringify({ version: 1,
+    targets: { alice: { apiKeyFile: 'alice' }, bob: { apiKeyFile: 'bob' } },
+    routes: { [APPROVED]: { target, backfill: true } } }));
+  vi.stubEnv('IMMICH_ROUTING_FILE', file);
+  const connect = async () => {
+    const count = mocks.startWaClient.mock.calls.length;
+    await import('../src/index.ts');
+    await vi.waitFor(() => expect(mocks.startWaClient).toHaveBeenCalledTimes(count + 1));
+    const opts = mocks.startWaClient.mock.calls.at(-1)![0];
+    const sock = fakeSock([{ id: APPROVED, subject: 'Approved' }]); await opts.onReady(sock);
+    return { opts, sock };
+  };
+  route('alice'); const first = await connect();
+  await first.opts.onMessage(first.sock, zipMessage(APPROVED));
+  await vi.waitFor(() => expect(first.sock.sendMessage).toHaveBeenCalledOnce());
+  route('bob'); vi.resetModules(); const second = await connect();
+  await second.opts.onMessage(second.sock, zipMessage(APPROVED));
+  const fresh = zipMessage(APPROVED); fresh.key.id = 'new-zip-submission';
+  await second.opts.onMessage(second.sock, fresh);
+  await vi.waitFor(() => expect(second.sock.sendMessage).toHaveBeenCalledOnce());
+  expect(mocks.download).toHaveBeenCalledTimes(2);
+  const db = new Database(dbPath, { readonly: true });
+  try { expect(db.prepare('SELECT target_id FROM outbox ORDER BY target_id').all()).toEqual([{ target_id: 'alice' }, { target_id: 'bob' }]); }
+  finally { db.close(); }
 });
