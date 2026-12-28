@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import AdmZip from 'adm-zip';
@@ -497,4 +497,134 @@ it('checks elapsed recovery time after a socket wait before its timer callback c
     expect(sockets[1]!.updateMediaMessage).not.toHaveBeenCalled();
     expect(queued()).toEqual([`${GROUP}:A`]);
   } finally { clock?.mockRestore(); db.close(); }
+});
+
+it.each(['live', 'history'])('lets a ready photo pass an unresolved group in the same %s batch', async (kind) => {
+  const UNKNOWN = '120363000000000004@g.us';
+  let answer!: (groups: object) => void;
+  const resolved = { ...group(GROUP, 'Daycare'), ...group(UNKNOWN, 'Daycare') };
+  const { sockets } = fakeSockets([async () => group(GROUP, 'Daycare'), () => new Promise((resolve) => { answer = resolve; })]);
+  const { db, queued } = await startDaemon({ BACKFILL: kind === 'history' ? 'true' : 'false' });
+  try {
+    await expect.poll(() => sockets.length).toBe(1);
+    sockets[0]!.ev.emit('connection.update', { connection: 'open' });
+    sockets[0]!.deliver(photo('A'));
+    await expect.poll(queued).toContain(`${GROUP}:A`);
+    sockets[0]!.ev.emit('connection.update', { connection: 'close' });
+    await expect.poll(() => (pass(1_000), sockets.length)).toBe(2);
+    sockets[1]!.ev.emit('connection.update', { connection: 'open' });
+    const messages = [...photo('UNKNOWN', UNKNOWN)['messages.upsert'].messages, ...photo('READY')['messages.upsert'].messages];
+    sockets[1]!.deliver(kind === 'history'
+      ? { 'messaging-history.set': { messages } } as BaileysEventMap
+      : { 'messages.upsert': { type: 'append', messages } });
+    await expect.poll(queued, { timeout: 500 }).toContain(`${GROUP}:READY`);
+    expect(queued()).not.toContain(`${UNKNOWN}:UNKNOWN`);
+  } finally {
+    answer(resolved);
+    await expect.poll(queued).toHaveLength(3);
+    db.close();
+  }
+});
+
+const ZIP_GROUP = '120363000000000003@g.us';
+const archive = (id: string, caption?: string) => ({ 'messages.upsert': { type: 'append', messages: [
+  { key: { remoteJid: ZIP_GROUP, id }, message: { documentMessage: { fileName: 'export.zip', mimetype: 'application/zip', caption } } },
+] } } as BaileysEventMap);
+function zipBytes(contents: string): Buffer {
+  const zip = new AdmZip();
+  zip.addFile('IMG-20240101-WA0001.jpg', Buffer.from(contents));
+  return zip.toBuffer();
+}
+
+it('downloads and imports a later ZIP while an earlier ZIP download is stalled', async () => {
+  let finish!: () => void;
+  const { sockets } = fakeSockets([async () => group(GROUP, 'Daycare')]);
+  const { db } = await startDaemon({ BACKFILL_GROUP_JID: ZIP_GROUP });
+  const albums = () => db.prepare('SELECT album_name FROM outbox ORDER BY album_name').pluck().all();
+  try {
+    await expect.poll(() => sockets.length).toBe(1);
+    sockets[0]!.ev.emit('connection.update', { connection: 'open' });
+    vi.mocked(downloadMediaMessage).mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve(zipBytes('first')); }));
+    sockets[0]!.deliver(archive('ZIP1', 'First'));
+    await expect.poll(() => typeof finish).toBe('function');
+    vi.mocked(downloadMediaMessage).mockResolvedValueOnce(zipBytes('second'));
+    sockets[0]!.deliver(archive('ZIP2', 'Second'));
+    await expect.poll(albums, { timeout: 500 }).toEqual(['Second']);
+  } finally {
+    finish();
+    await expect.poll(() => sockets[0]!.sendMessage.mock.calls.length).toBe(2);
+    expect(albums()).toEqual(['First', 'Second']);
+    db.close();
+  }
+});
+
+it('imports a captioned ZIP while an earlier captionless ZIP waits for the first lookup', async () => {
+  let answer!: (groups: object) => void;
+  const { sockets } = fakeSockets([() => new Promise((resolve) => { answer = resolve; })]);
+  const { db } = await startDaemon({ BACKFILL_GROUP_JID: ZIP_GROUP });
+  const albums = () => db.prepare('SELECT album_name FROM outbox ORDER BY album_name').pluck().all();
+  try {
+    await expect.poll(() => sockets.length).toBe(1);
+    sockets[0]!.ev.emit('connection.update', { connection: 'open' });
+    vi.mocked(downloadMediaMessage).mockResolvedValueOnce(zipBytes('first')).mockResolvedValueOnce(zipBytes('second'));
+    sockets[0]!.deliver(archive('ZIP1'));
+    await expect.poll(() => vi.mocked(downloadMediaMessage).mock.calls.length).toBe(1);
+    sockets[0]!.deliver(archive('ZIP2', 'Explicit'));
+    await expect.poll(albums, { timeout: 500 }).toEqual(['Explicit']);
+  } finally {
+    answer(group(GROUP, 'Daycare'));
+    await expect.poll(() => sockets[0]!.sendMessage.mock.calls.length).toBe(2);
+    expect(albums()).toEqual(['Daycare', 'Explicit']);
+    db.close();
+  }
+});
+
+it('retains the first resolved ZIP default across a disconnect before download finishes', async () => {
+  let firstLookup!: (groups: object) => void;
+  let nextLookup!: (groups: object) => void;
+  let finish!: () => void;
+  const { sockets } = fakeSockets([
+    () => new Promise((resolve) => { firstLookup = resolve; }),
+    () => new Promise((resolve) => { nextLookup = resolve; }),
+  ]);
+  const { db, queued } = await startDaemon({ BACKFILL_GROUP_JID: ZIP_GROUP, WHITELIST_GROUPS: 'Daycare,Park' });
+  try {
+    await expect.poll(() => sockets.length).toBe(1);
+    sockets[0]!.ev.emit('connection.update', { connection: 'open' });
+    vi.mocked(downloadMediaMessage).mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve(zipBytes('archive')); }));
+    sockets[0]!.deliver(archive('ZIP'));
+    await expect.poll(() => typeof finish).toBe('function');
+    firstLookup(group(GROUP, 'Daycare'));
+    sockets[0]!.deliver(photo('A'));
+    await expect.poll(queued).toContain(`${GROUP}:A`);
+    sockets[0]!.ev.emit('connection.update', { connection: 'close' });
+    finish();
+    await expect.poll(() => (pass(1_000), sockets.length)).toBe(2);
+    sockets[1]!.ev.emit('connection.update', { connection: 'open' });
+    nextLookup(group(GROUP, 'Park'));
+    await expect.poll(() => sockets.reduce((n, s) => n + s.sendMessage.mock.calls.length, 0)).toBe(1);
+    expect(db.prepare("SELECT album_name FROM outbox WHERE group_jid = 'import'").pluck().all()).toEqual(['Daycare']);
+  } finally { db.close(); }
+});
+
+it('releases ZIP import ownership after a malformed archive and deduplicates concurrent exports', async () => {
+  const { sockets } = fakeSockets([async () => group(GROUP, 'Daycare')]);
+  const { db } = await startDaemon({ BACKFILL_GROUP_JID: ZIP_GROUP });
+  try {
+    await expect.poll(() => sockets.length).toBe(1);
+    sockets[0]!.ev.emit('connection.update', { connection: 'open' });
+    const bytes = zipBytes('same photo');
+    vi.mocked(downloadMediaMessage).mockResolvedValueOnce(Buffer.from('broken ZIP')).mockResolvedValue(bytes);
+    sockets[0]!.deliver(archive('BAD', 'Bad'));
+    sockets[0]!.deliver(archive('GOOD1', 'Good'));
+    sockets[0]!.deliver(archive('GOOD2', 'Good'));
+    await expect.poll(() => sockets[0]!.sendMessage.mock.calls.length).toBe(3);
+    const rows = db.prepare('SELECT album_name, file_path FROM outbox').all() as { album_name: string; file_path: string }[];
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.album_name).toBe('Good');
+    expect(readFileSync(rows[0]!.file_path).toString()).toBe('same photo');
+    const replies = JSON.stringify(sockets[0]!.sendMessage.mock.calls);
+    expect(replies).toContain('Backfill failed');
+    expect(replies).toContain('already queued: 1');
+  } finally { db.close(); }
 });

@@ -236,7 +236,8 @@ membership cannot be pulled through the live connection at all. Two reliable opt
    a captionless ZIP downloads immediately and waits for the group lookup before choosing its album.
 4. The bot downloads, unzips, imports every photo/video, and replies with a summary.
 
-ZIP imports run one at a time without holding up normal photos in the same delivery batch.
+ZIP downloads and album lookups proceed independently. Imports write files one at a time,
+without holding up normal photos in the same delivery batch.
 The configured backfill JID authorizes ZIP imports only; normal photos in that group still need
 to match `WHITELIST_GROUPS`.
 

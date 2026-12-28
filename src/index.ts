@@ -203,20 +203,24 @@ async function main(): Promise<void> {
 
   let backfillDefaultAlbum = config.singleAlbumName ?? 'WhatsApp Backfill';
   let backfillAlbumKnown = false;
+  let resolveFirstBackfillAlbum!: (album: string) => void;
+  const firstBackfillAlbum = new Promise<string>((resolve) => { resolveFirstBackfillAlbum = resolve; });
 
   // WhatsApp can deliver the initial history batch ~200ms after connect —
   // before groupFetchAllParticipating() resolves the whitelist. Processing
   // against an empty whitelist drops real messages as "not whitelisted"
   // (photos queued while the host was off land exactly in that batch). Hold
-  // all message processing until the first whitelist resolution succeeds, even if
+  // live-media capture until the first whitelist resolution succeeds, even if
   // that takes another connection: WhatsApp does not send them again.
   //
   // The same on later connections, for groups not on the list yet: one may have been
   // joined or renamed while offline. Those already on it need not wait.
   let whitelistGate = createGate();
   const groupsKnown = new WeakSet<WASocket>();
+  const groupsReady = (jid?: string): boolean =>
+    !!(currentSock?.ws.isOpen && groupsKnown.has(currentSock)) || !!(jid && whitelistJids.has(jid));
   const waitForGroups = async (jid?: string): Promise<void> => {
-    while (!(currentSock?.ws.isOpen && groupsKnown.has(currentSock)) && !(jid && whitelistJids.has(jid))) {
+    while (!groupsReady(jid)) {
       await whitelistGate.wait();
     }
   };
@@ -238,8 +242,38 @@ async function main(): Promise<void> {
   });
   const requests = mediaRequests((jid) => whitelistJids.has(jid));
   const zipRequests = mediaRequests((jid) => jid === config.backfillGroupJid);
-  const zipTasks = new Set<Promise<void>>();
-  let zipTail: Promise<void> = Promise.resolve();
+  const backgroundTasks = new Set<Promise<void>>();
+  function background(task: Promise<unknown>, label: string): Promise<void> {
+    const handled = task.then(() => {}).catch((err) => {
+      logger.warn({ err: (err as Error).message }, label);
+    }).finally(() => backgroundTasks.delete(handled));
+    backgroundTasks.add(handled);
+    return handled;
+  }
+  let zipImportTail: Promise<void> = Promise.resolve();
+  function serializeZipImport<T>(work: () => Promise<T>): Promise<T> {
+    const task = zipImportTail.then(work);
+    zipImportTail = task.then(() => {}, () => {});
+    return task;
+  }
+  const captureMedia = async (m: WAMessage) => {
+    noteAnchor(m);
+    const outcome = await ingest.ingest(requests, m);
+    if (outcome === 'queued') logger.info({ jid: m.key?.remoteJid }, 'live queued');
+    return outcome;
+  };
+  // Retain unknown-group messages without holding ready messages behind them.
+  // Deferred captures stay sequential so a large initial history batch does not
+  // start every download at once when the first lookup completes.
+  let deferredMediaTail: Promise<void> = Promise.resolve();
+  const captureWhenReady = (m: WAMessage) => {
+    if (groupsReady(m.key?.remoteJid ?? '')) return captureMedia(m);
+    deferredMediaTail = background(deferredMediaTail.then(async () => {
+      await waitForGroups(m.key?.remoteJid ?? '');
+      await captureMedia(m);
+    }), 'deferred media process threw');
+    return Promise.resolve('deferred' as const);
+  };
 
   /** Everything that works from a list of the whitelisted groups, once that is known. */
   function watchGroups(sock: WASocket): void {
@@ -316,31 +350,21 @@ async function main(): Promise<void> {
       // treated as normal media. Exact jid only: a group's subject is chosen by
       // whoever created it, so it must never authorize a download.
       if (config.backfillGroupJid && jid === config.backfillGroupJid && isBackfillArchive(m)) {
-        const admittedAlbum = backfillAlbumKnown ? backfillDefaultAlbum : undefined;
-        const task = zipTail.then(() => handleBackfillMessage(zipRequests, m, {
+        const admittedAlbum = backfillAlbumKnown ? Promise.resolve(backfillDefaultAlbum) : firstBackfillAlbum;
+        background(handleBackfillMessage(zipRequests, m, {
           outbox,
           dedup,
           outboxDir,
           logger,
           defaultAlbum: backfillDefaultAlbum,
-          resolveDefaultAlbum: async () => {
-            if (admittedAlbum !== undefined) return admittedAlbum;
-            await waitForGroups();
-            return backfillDefaultAlbum;
-          },
-        })).then(() => {}).catch((err) => {
-          logger.warn({ err: (err as Error).message }, 'backfill task failed');
-        }).finally(() => zipTasks.delete(task));
-        zipTasks.add(task);
-        zipTail = task;
+          resolveDefaultAlbum: () => admittedAlbum,
+          serializeImport: serializeZipImport,
+        }), 'backfill task failed');
         return;
       }
 
-      await waitForGroups(jid);
-      noteAnchor(m);
       try {
-        const outcome = await ingest.ingest(requests, m);
-        if (outcome === 'queued') logger.info({ jid }, 'live queued');
+        await captureWhenReady(m);
       } catch (err) {
         logger.warn({ err: (err as Error).message }, 'live process threw');
       }
@@ -349,10 +373,8 @@ async function main(): Promise<void> {
       ? async (sock, messages) => {
           const batchTally: Record<string, number> = {};
           for (const m of messages) {
-            await waitForGroups(m.key?.remoteJid ?? '');
-            noteAnchor(m);
             try {
-              const o = await ingest.ingest(requests, m);
+              const o = await captureWhenReady(m);
               batchTally[o] = (batchTally[o] ?? 0) + 1;
             } catch (err) {
               batchTally.throw = (batchTally.throw ?? 0) + 1;
@@ -380,7 +402,10 @@ async function main(): Promise<void> {
           whitelistJids.clear();
           for (const g of resolved) whitelistJids.add(g.jid);
           if (resolved[0]) backfillDefaultAlbum = resolved[0].name;
-          backfillAlbumKnown = true;
+          if (!backfillAlbumKnown) {
+            backfillAlbumKnown = true;
+            resolveFirstBackfillAlbum(backfillDefaultAlbum);
+          }
           logger.info(
             { count: resolved.length, groups: resolved.map((g) => g.name) },
             'whitelist resolved',
@@ -440,9 +465,8 @@ async function main(): Promise<void> {
     healthMonitor.stop();
     reactor?.stop();
 
-    // Bounded, not unbounded: race drain.stop() against a timeout so a slow
-    // batch can't hang shutdown forever. `.unref()` the timer so it can never
-    // itself keep the process alive if drain.stop() wins the race first.
+    // Bound uploads and deferred capture/import work so a slow operation cannot
+    // hang shutdown forever. The timer itself must not keep the process alive.
     await new Promise<void>((resolveShutdown) => {
       let settled = false;
       const finish = (): void => {
@@ -451,11 +475,11 @@ async function main(): Promise<void> {
         resolveShutdown();
       };
       const timer = setTimeout(() => {
-        logger.warn({ timeoutMs: GRACEFUL_SHUTDOWN_TIMEOUT_MS }, 'drain.stop() timed out; closing anyway');
+        logger.warn({ timeoutMs: GRACEFUL_SHUTDOWN_TIMEOUT_MS }, 'pending work timed out; closing anyway');
         finish();
       }, GRACEFUL_SHUTDOWN_TIMEOUT_MS);
       timer.unref();
-      void Promise.allSettled([drain.stop(), ...zipTasks]).then(() => {
+      void Promise.allSettled([drain.stop(), ...backgroundTasks]).then(() => {
         clearTimeout(timer);
         finish();
       });

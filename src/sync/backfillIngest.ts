@@ -25,6 +25,8 @@ export interface BackfillIngestDeps extends DownloadDeps {
   defaultAlbum: string;
   /** Resolve the current default after downloading a captionless ZIP. */
   resolveDefaultAlbum?: () => Promise<string>;
+  /** Protect shared staged paths without blocking other downloads or album waits. */
+  serializeImport?: <T>(work: () => Promise<T>) => Promise<T>;
 }
 
 /** Locate a documentMessage through the common WhatsApp wrappers. */
@@ -82,18 +84,19 @@ export async function handleBackfillMessage(
     const normalized = { key: m.key, message: { documentMessage: found.doc } } as WAMessage;
     const buffer = await mediaDownload(sock, normalized, deps)();
     const albumName = caption || (deps.resolveDefaultAlbum ? await deps.resolveDefaultAlbum() : deps.defaultAlbum);
-    tmp = mkdtempSync(join(tmpdir(), 'wa-backfill-'));
-
-    deps.logger.info({ bytes: buffer.length }, 'backfill: unzipping');
-    new AdmZip(buffer).extractAllTo(tmp, /* overwrite */ true);
-
-    const stats = await importFolder(tmp, {
-      outbox: deps.outbox,
-      dedup: deps.dedup,
-      outboxDir: deps.outboxDir,
-      albumName,
-      logger: deps.logger,
-    });
+    const importArchive = async () => {
+      tmp = mkdtempSync(join(tmpdir(), 'wa-backfill-'));
+      deps.logger.info({ bytes: buffer.length }, 'backfill: unzipping');
+      new AdmZip(buffer).extractAllTo(tmp, /* overwrite */ true);
+      return importFolder(tmp, {
+        outbox: deps.outbox,
+        dedup: deps.dedup,
+        outboxDir: deps.outboxDir,
+        albumName,
+        logger: deps.logger,
+      });
+    };
+    const stats = await (deps.serializeImport ? deps.serializeImport(importArchive) : importArchive());
     deps.logger.info({ ...stats, album: albumName }, 'backfill: import complete');
 
     if (jid) {
