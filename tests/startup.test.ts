@@ -662,6 +662,60 @@ it.each(['upsert', 'history'])('keeps a separate cold-start %s independent while
   }
 });
 
+it.each([
+  { kind: 'upsert', close: 'logout' },
+  { kind: 'history', close: 'logout' },
+  { kind: 'upsert', close: 'transient' },
+  { kind: 'history', close: 'transient' },
+])('captures authorized deferred $kind photos after $close and skips an unresolved group', async ({ kind, close }) => {
+  let answer!: (groups: object) => void;
+  let release!: () => void;
+  const { sockets } = fakeSockets([
+    () => new Promise((resolve) => { answer = resolve; }),
+    async () => group(GROUP, 'Daycare'),
+  ]);
+  const { db, queued } = await startDaemon({ BACKFILL: 'true' });
+  try {
+    await expect.poll(() => sockets.length).toBe(1);
+    sockets[0]!.ev.emit('connection.update', { connection: 'open' });
+    vi.mocked(downloadMediaMessage).mockReset().mockImplementation(async (m) => {
+      if (m.key.id === 'STALLED') return new Promise<Buffer>((resolve) => {
+        release = () => resolve(Buffer.from('stalled'));
+      });
+      return Buffer.from('photo');
+    });
+    const messages = [
+      ...photo('STALLED')['messages.upsert'].messages,
+      ...photo('UNRESOLVED', '120363000000000009@g.us')['messages.upsert'].messages,
+      ...photo('SAME_BATCH')['messages.upsert'].messages,
+    ];
+    sockets[0]!.deliver(kind === 'upsert' ? { 'messages.upsert': { type: 'append', messages } }
+      : { 'messaging-history.set': { messages } } as BaileysEventMap);
+    sockets[0]!.deliver(photo('INDEPENDENT'));
+    // Let both deliveries defer every message before authorizing the group.
+    await new Promise((resolve) => setImmediate(resolve));
+    answer(group(GROUP, 'Daycare'));
+    await expect.poll(() => typeof release).toBe('function');
+    await expect.poll(queued).toEqual([`${GROUP}:INDEPENDENT`]);
+    sockets[0]!.ev.emit('connection.update', { connection: 'close', lastDisconnect: {
+      error: { output: { statusCode: close === 'logout' ? 401 : 500 } },
+    } });
+    if (close === 'transient') {
+      await expect.poll(() => (pass(1_000), sockets.length)).toBe(2);
+      sockets[1]!.ev.emit('connection.update', { connection: 'open' });
+    }
+    release();
+    await expect.poll(queued, { timeout: 500 }).toEqual([
+      `${GROUP}:INDEPENDENT`, `${GROUP}:SAME_BATCH`, `${GROUP}:STALLED`,
+    ]);
+    expect(vi.mocked(downloadMediaMessage).mock.calls.map(([m]) => m.key.id).sort()).toEqual(['INDEPENDENT', 'SAME_BATCH', 'STALLED']);
+    expect(sockets).toHaveLength(close === 'logout' ? 1 : 2);
+  } finally {
+    release?.();
+    db.close();
+  }
+});
+
 it.each(['valid', 'invalid'])('sends one %s ZIP result after its first socket opens', async (kind) => {
   const { sockets } = fakeSockets([async () => group(GROUP, 'Daycare')]);
   const { db } = await startDaemon({ BACKFILL_GROUP_JID: ZIP_GROUP });

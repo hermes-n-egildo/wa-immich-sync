@@ -221,7 +221,7 @@ async function main(): Promise<void> {
   const groupsReady = (jid?: string): boolean =>
     !!(currentSock?.ws.isOpen && groupsKnown.has(currentSock)) || !!(jid && whitelistJids.has(jid));
   const waitForGroups = async (jid?: string): Promise<void> => {
-    terminalConnection.signal.throwIfAborted();
+    // Logout cancels unresolved lookups, not capture already authorized by one.
     while (!groupsReady(jid)) {
       await whitelistGate.wait(terminalConnection.signal);
     }
