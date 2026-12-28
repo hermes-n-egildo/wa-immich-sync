@@ -15,6 +15,9 @@ export interface DownloadDeps {
 
 const REUPLOAD_TIMEOUT_MS = 60_000;
 
+/** Recovery has exhausted its per-message budget, including reconnects. */
+export class MediaReuploadTimeoutError extends Error {}
+
 /**
  * Returns a download of a message's media that can be called again to retry it.
  * WhatsApp deletes media after some time; the linked account's phone is then asked to
@@ -29,17 +32,25 @@ export function mediaDownload(
   { download = downloadMediaMessage, logger, reuploadTimeoutMs = REUPLOAD_TIMEOUT_MS }: DownloadDeps = {},
 ): () => Promise<Buffer> {
   let gaveUp = false;
+  // Keep the original monotonic deadline when a disconnect starts another try.
+  let deadline: number | undefined;
+  const expiredError = () => new MediaReuploadTimeoutError('media has expired, and the phone did not upload it again in time');
   const reuploadRequest = async (expired: WAMessage): Promise<WAMessage> => {
-    if (gaveUp) throw new Error('media has expired, and the phone did not upload it again');
+    deadline ??= performance.now() + reuploadTimeoutMs;
+    const remainingMs = deadline - performance.now();
+    if (gaveUp || remainingMs <= 0) {
+      gaveUp = true;
+      throw expiredError();
+    }
     let timer: NodeJS.Timeout | undefined;
     const controller = new AbortController();
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         gaveUp = true;
-        const error = new Error('media has expired, and the phone did not upload it again in time');
+        const error = expiredError();
         controller.abort(error);
         reject(error);
-      }, reuploadTimeoutMs);
+      }, remainingMs);
     });
     const request = Promise.resolve().then(() => sock.updateMediaMessage(expired, controller.signal));
     return Promise.race([request, timeout]).finally(() => clearTimeout(timer));

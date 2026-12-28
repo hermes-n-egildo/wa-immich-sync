@@ -215,7 +215,7 @@ async function main(): Promise<void> {
   let whitelistGate = createGate();
   const groupsKnown = new WeakSet<WASocket>();
   const waitForGroups = async (jid?: string): Promise<void> => {
-    while (!(currentSock && groupsKnown.has(currentSock)) && !(jid && whitelistJids.has(jid))) {
+    while (!(currentSock?.ws.isOpen && groupsKnown.has(currentSock)) && !(jid && whitelistJids.has(jid))) {
       await whitelistGate.wait();
     }
   };
@@ -227,6 +227,10 @@ async function main(): Promise<void> {
     updateMediaMessage: async (m, signal) => {
       while (!currentSock?.ws.isOpen) await connectionGate.wait(signal);
       signal.throwIfAborted();
+      const jid = m.key.remoteJid ?? '';
+      if (jid !== config.backfillGroupJid && !whitelistJids.has(jid)) {
+        throw new Error('media recovery group is no longer whitelisted');
+      }
       return requestMediaReupload(currentSock, m, signal);
     },
     sendMessage: (...args) => currentSock!.sendMessage(...args),

@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -46,21 +46,33 @@ function fakeSockets(groups: (() => Promise<object>)[]) {
 }
 
 let umask: number;
+let signalListeners: Map<'SIGINT' | 'SIGTERM', Set<Function>>;
+let directories: string[];
 beforeEach(() => {
   umask = process.umask();
+  directories = [];
+  signalListeners = new Map((['SIGINT', 'SIGTERM'] as const).map((signal) => [signal, new Set(process.listeners(signal))]));
   vi.resetModules();
   vi.mocked(downloadMediaMessage).mockReset().mockResolvedValue(Buffer.from('photo'));
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
 });
 afterEach(() => {
   process.umask(umask);
+  for (const [signal, before] of signalListeners) {
+    for (const listener of process.listeners(signal)) {
+      if (!before.has(listener)) process.removeListener(signal, listener as () => void);
+    }
+  }
+  vi.clearAllTimers();
   vi.useRealTimers();
   vi.unstubAllEnvs();
+  for (const dir of directories) rmSync(dir, { recursive: true, force: true });
 });
 
 /** Start the daemon and return a database connection to look at its queue. */
 async function startDaemon() {
   const dir = mkdtempSync(join(tmpdir(), 'startup-'));
+  directories.push(dir);
   const env = {
     WHITELIST_GROUPS: 'Daycare',
     BACKFILL: 'false',
@@ -252,4 +264,68 @@ it('never dispatches an expired request when the connection opens after its dead
   expect(sockets.flatMap(({ updateMediaMessage }) => updateMediaMessage.mock.calls)).toEqual([]);
   expect(queued()).toEqual([`${GROUP}:A`]);
   db.close();
+});
+
+it('retains an unknown group photo flushed after the old socket closes', async () => {
+  const JOINED = '120363000000000001@g.us';
+  const { sockets } = fakeSockets([
+    async () => group(GROUP, 'Daycare'),
+    async () => ({ ...group(GROUP, 'Daycare'), ...group(JOINED, 'Daycare') }),
+  ]);
+  const { db, queued } = await startDaemon();
+  try {
+    await expect.poll(() => sockets.length).toBe(1);
+    sockets[0]!.ev.emit('connection.update', { connection: 'open' });
+    sockets[0]!.deliver(photo('A'));
+    await expect.poll(queued).toEqual([`${GROUP}:A`]);
+    sockets[0]!.ev.emit('connection.update', { connection: 'close' });
+    sockets[0]!.deliver(photo('FLUSHED', JOINED));
+    await new Promise((resolve) => setImmediate(resolve));
+    await expect.poll(() => (pass(1_000), sockets.length)).toBe(2);
+    sockets[1]!.ev.emit('connection.update', { connection: 'open' });
+    await expect.poll(queued).toEqual([`${GROUP}:A`, `${JOINED}:FLUSHED`]);
+  } finally {
+    db.close();
+  }
+});
+
+it.each([true, false])('does not recover or capture media after its group is excluded (expired: %s)', async (expired) => {
+  const LIVE = '120363000000000002@g.us';
+  let answer!: (groups: object) => void;
+  let finishDownload!: () => void;
+  const { sockets } = fakeSockets([
+    async () => group(GROUP, 'Daycare'),
+    () => new Promise((resolve) => (answer = resolve)),
+  ]);
+  const { db, queued } = await startDaemon();
+  try {
+    await expect.poll(() => sockets.length).toBe(1);
+    sockets[0]!.ev.emit('connection.update', { connection: 'open' });
+    sockets[0]!.deliver(photo('A'));
+    await expect.poll(queued).toEqual([`${GROUP}:A`]);
+    vi.mocked(downloadMediaMessage).mockImplementationOnce((async (m, _type, _options, ctx) => {
+      await new Promise<void>((resolve) => { finishDownload = resolve; });
+      if (expired) await ctx!.reuploadRequest(m);
+      return Buffer.from('photo');
+    }) as typeof downloadMediaMessage);
+    sockets[0]!.ev.emit('connection.update', { connection: 'close' });
+    await expect.poll(() => (pass(1_000), sockets.length)).toBe(2);
+    sockets[1]!.ev.emit('connection.update', { connection: 'open' });
+    sockets[1]!.deliver({ 'messages.upsert': { type: 'append', messages: [
+      ...photo('EXCLUDED')['messages.upsert'].messages,
+      ...photo('AFTER', LIVE)['messages.upsert'].messages,
+    ] } });
+    await expect.poll(() => typeof finishDownload).toBe('function');
+    answer({ ...group(GROUP, 'Private'), ...group(LIVE, 'Daycare') });
+    sockets[1]!.deliver(photo('CONTROL', LIVE));
+    await expect.poll(queued).toContain(`${LIVE}:CONTROL`);
+    finishDownload();
+    await new Promise((resolve) => setImmediate(resolve));
+    await vi.advanceTimersByTimeAsync(8_000);
+    await expect.poll(queued).toContain(`${LIVE}:AFTER`);
+    expect(sockets[1]!.updateMediaMessage).not.toHaveBeenCalled();
+    expect(queued()).toEqual([`${GROUP}:A`, `${LIVE}:AFTER`, `${LIVE}:CONTROL`]);
+  } finally {
+    db.close();
+  }
 });

@@ -55,5 +55,39 @@ it('gives up when the phone does not answer, and asks only once', async () => {
   const { extract, sock, fetched } = setup(() => new Promise(() => {}));
   await expect(extract()).rejects.toThrow('media has expired');
   expect(sock.updateMediaMessage).toHaveBeenCalledOnce();
-  expect(fetched).toHaveBeenCalledTimes(4);
+  expect(fetched).toHaveBeenCalledOnce();
+});
+
+it('shares one recovery deadline across disconnects and stops retrying when it expires', async () => {
+  vi.useFakeTimers();
+  try {
+    const updateMediaMessage = vi.fn((_m: WAMessage, signal: AbortSignal) => new Promise<WAMessage>((_, reject) => {
+      const onAbort = () => { clearTimeout(timer); reject(signal.reason); };
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', onAbort);
+        reject(new Error('Connection Closed'));
+      }, 55_000);
+      signal.addEventListener('abort', onAbort, { once: true });
+    }));
+    const download = vi.fn(async (m, _type, _opts, ctx) => {
+      await ctx.reuploadRequest(m);
+      return Buffer.from('photo');
+    });
+    let settled = false;
+    const done = extractMedia({ updateMediaMessage }, {
+      key: { id: 'M1', remoteJid: 'g@g.us' }, message: { imageMessage: {} },
+    } as WAMessage, config, 'Fam', {
+      download: download as typeof import('@whiskeysockets/baileys').downloadMediaMessage,
+    }).then(() => { settled = true; return undefined; }, (err: Error) => { settled = true; return err; });
+    await vi.advanceTimersByTimeAsync(61_000);
+    const settledAtDeadline = settled;
+    // Drain even the broken implementation so failed checks leave no live wait.
+    await vi.advanceTimersByTimeAsync(170_000);
+    const error = await done;
+    expect(error?.message).toContain('media has expired');
+    expect({ settledAtDeadline, requests: updateMediaMessage.mock.calls.length }).toEqual({ settledAtDeadline: true, requests: 2 });
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
 });

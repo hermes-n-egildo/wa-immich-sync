@@ -302,3 +302,36 @@ describe('ingest staging failures', () => {
     spy.mockRestore();
   });
 });
+
+describe('whitelist changes during capture', () => {
+  it('does not stage or react when the group is excluded during download', async () => {
+    const { ing, sock, extract, outbox, dir, db, trackReaction } = setup();
+    try {
+      extract.mockImplementationOnce(async () => {
+        ing.setGroups([]);
+        return item();
+      });
+      expect(await ing.ingest(sock, msg())).toBe('skipped-not-whitelisted');
+      expect(outbox.has('g@g.us:A1')).toBe(false);
+      expect(readdirSync(dir, { recursive: true }).filter((entry) => entry !== 'tmp')).toEqual([]);
+      expect(trackReaction).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
+  it('removes staged bytes without queueing or reacting if the group is excluded during the write', async () => {
+    const { ing, sock, outbox, dir, db, trackReaction } = setup();
+    const staging = await import('../src/sync/staging.ts');
+    const actual = await vi.importActual<typeof staging>('../src/sync/staging.ts');
+    vi.mocked(staging.stageFile).mockImplementationOnce(async (...args) => {
+      const path = await actual.stageFile(...args);
+      ing.setGroups([]);
+      return path;
+    });
+    try {
+      expect(await ing.ingest(sock, msg())).toBe('skipped-not-whitelisted');
+      expect(outbox.has('g@g.us:A1')).toBe(false);
+      expect(readdirSync(dir, { recursive: true }).filter((entry) => entry !== 'tmp')).toEqual([]);
+      expect(trackReaction).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+});

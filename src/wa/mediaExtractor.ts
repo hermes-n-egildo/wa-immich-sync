@@ -1,7 +1,7 @@
 import type { WAMessage } from '@whiskeysockets/baileys';
 import type { AppConfig, MediaItem, MediaKind } from '../types.ts';
 import { withRetry, type RetryOpts } from '../util/retry.ts';
-import { mediaDownload, type DownloadDeps, type MediaRequester } from './downloadMedia.ts';
+import { mediaDownload, MediaReuploadTimeoutError, type DownloadDeps, type MediaRequester } from './downloadMedia.ts';
 
 /** Minimal shape of the socket bits the extractor needs (eases testing). */
 type DownloadSock = MediaRequester;
@@ -69,6 +69,7 @@ export async function extractMedia(
   const normalized = { key: m.key, message: content } as WAMessage;
   const buffer = await withRetry(mediaDownload(sock, normalized, deps), {
     ...deps.retry,
+    shouldRetry: (err) => !(err instanceof MediaReuploadTimeoutError) && (deps.retry?.shouldRetry?.(err) ?? true),
     onRetry: (err, attempt) =>
       deps.logger?.error(
         { messageId: `${groupJid}:${rawId}`, attempt, err: (err as Error).message },

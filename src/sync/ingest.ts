@@ -87,7 +87,7 @@ export function createIngest(deps: IngestDeps) {
 
   async function ingest(sock: IngestSock, m: WAMessage): Promise<IngestOutcome> {
     const jid = m.key?.remoteJid ?? '';
-    const group = whitelist.get(jid);
+    let group = whitelist.get(jid);
     if (!group) return 'skipped-not-whitelisted';
 
     // Dedup BEFORE downloading. History/append batches replay already-handled
@@ -115,6 +115,11 @@ export function createIngest(deps: IngestDeps) {
       );
       return 'skipped-no-media';
     }
+
+    // A replacement connection can exclude the group while bytes are in flight.
+    // The latest completed lookup controls any new durable capture.
+    group = whitelist.get(jid);
+    if (!group) return 'skipped-not-whitelisted';
 
     // Re-check after the download: a concurrent upsert ('notify' then 'append'
     // carrying the same message) may have queued it while we awaited the bytes.
@@ -144,6 +149,12 @@ export function createIngest(deps: IngestDeps) {
             'staging failed, retrying',
           ),
       });
+      group = whitelist.get(jid);
+      if (!group) {
+        // Another delivery may already have committed this same staged path.
+        if (!deps.outbox.has(item.messageId)) await rm(filePath, { force: true });
+        return 'skipped-not-whitelisted';
+      }
       try {
         deps.outbox.enqueue({
           messageId: item.messageId,

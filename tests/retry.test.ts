@@ -4,6 +4,17 @@ import { withRetry } from '../src/util/retry.ts';
 const noSleep = async () => {};
 
 describe('withRetry', () => {
+  it('does not sleep or retry a terminal failure', async () => {
+    const error = new Error('deadline');
+    const fn = vi.fn(async () => { throw error; });
+    const sleep = vi.fn(noSleep);
+    const onRetry = vi.fn();
+    await expect(withRetry(fn, { sleep, onRetry, shouldRetry: () => false })).rejects.toBe(error);
+    expect(fn).toHaveBeenCalledOnce();
+    expect(sleep).not.toHaveBeenCalled();
+    expect(onRetry).not.toHaveBeenCalled();
+  });
+
   it('returns the result without retrying when the first attempt succeeds', async () => {
     const fn = vi.fn(async () => 'ok');
     const onRetry = vi.fn();
