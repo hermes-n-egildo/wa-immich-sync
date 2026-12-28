@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import AdmZip from 'adm-zip';
 import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
-import { mediaDownload, type DownloadDeps } from '../wa/downloadMedia.ts';
+import { mediaDownload, type DownloadDeps, type MediaRequester } from '../wa/downloadMedia.ts';
 import type { DedupStore } from './dedupStore.ts';
 import type { OutboxStore } from './outboxStore.ts';
 import { importFolder } from './importFolder.ts';
@@ -47,7 +47,7 @@ function isZip(doc: NonNullable<AnyMsg>): boolean {
   return name.toLowerCase().endsWith('.zip') || mime.includes('zip');
 }
 
-type DownloadSock = Pick<WASocket, 'updateMediaMessage' | 'sendMessage'>;
+type DownloadSock = MediaRequester & Pick<WASocket, 'sendMessage'>;
 
 /**
  * Handle a message in the dedicated backfill group. If it carries a `.zip`

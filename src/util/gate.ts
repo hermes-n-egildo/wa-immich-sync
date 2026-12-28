@@ -6,24 +6,32 @@
  */
 export interface Gate {
   open(): void;
-  wait(): Promise<void>;
+  wait(signal?: AbortSignal): Promise<void>;
   readonly isOpen: boolean;
 }
 
 export function createGate(): Gate {
   let opened = false;
-  let release!: () => void;
-  const promise = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  const waiting = new Set<() => void>();
 
   return {
     open(): void {
       opened = true;
-      release();
+      for (const release of waiting) release();
     },
-    wait(): Promise<void> {
-      return promise;
+    wait(signal?: AbortSignal): Promise<void> {
+      if (signal?.aborted) return Promise.reject(signal.reason);
+      if (opened) return Promise.resolve();
+      return new Promise((resolve, reject) => {
+        const clean = () => {
+          waiting.delete(release);
+          signal?.removeEventListener('abort', abort);
+        };
+        const release = () => { clean(); resolve(); };
+        const abort = () => { clean(); reject(signal!.reason); };
+        waiting.add(release);
+        signal?.addEventListener('abort', abort, { once: true });
+      });
     },
     get isOpen(): boolean {
       return opened;

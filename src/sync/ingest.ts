@@ -1,5 +1,6 @@
 import { rm } from 'node:fs/promises';
-import type { WAMessage, WAMessageKey, WASocket } from '@whiskeysockets/baileys';
+import type { WAMessage, WAMessageKey } from '@whiskeysockets/baileys';
+import type { MediaRequester } from '../wa/downloadMedia.ts';
 import type { AppConfig, GroupConfig } from '../types.ts';
 import { withRetry } from '../util/retry.ts';
 import { extractMedia, type ExtractDeps } from '../wa/mediaExtractor.ts';
@@ -53,7 +54,7 @@ export type IngestOutcome =
   | 'queued'
   | 'error';
 
-type IngestSock = Pick<WASocket, 'updateMediaMessage'>;
+type IngestSock = MediaRequester;
 
 /**
  * Capture a WhatsApp message: whitelist, dedup, extract, write bytes to disk,

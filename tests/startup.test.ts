@@ -14,6 +14,14 @@ vi.mock('@whiskeysockets/baileys', async (importActual) => ({
   downloadMediaMessage: vi.fn(async () => Buffer.from('photo')),
   fetchLatestBaileysVersion: vi.fn(async () => ({ version: [2, 3000, 0] })),
 }));
+// Exercise routing through real daemon startup; the bounded protocol response
+// wait itself is covered separately against Baileys' helpers.
+vi.mock('../src/wa/mediaReupload.ts', () => ({
+  requestMediaReupload: (sock: { updateMediaMessage: (m: unknown) => unknown }, m: unknown, signal: AbortSignal) => {
+    signal.throwIfAborted();
+    return sock.updateMediaMessage(m);
+  },
+}));
 
 const GROUP = '120363000000000000@g.us';
 
@@ -41,6 +49,7 @@ let umask: number;
 beforeEach(() => {
   umask = process.umask();
   vi.resetModules();
+  vi.mocked(downloadMediaMessage).mockReset().mockResolvedValue(Buffer.from('photo'));
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
 });
 afterEach(() => {
@@ -173,5 +182,74 @@ it('has expired media uploaded again through the next connection when the first 
   sockets[1]!.ev.emit('connection.update', { connection: 'open' });
   await expect.poll(queued).toEqual([`${GROUP}:A`, `${GROUP}:B`]);
   expect(sockets.map(({ updateMediaMessage }) => updateMediaMessage.mock.calls.length)).toEqual([0, 1]);
+  db.close();
+});
+
+it('drains an old mixed batch against the current resolved groups without a third connection', async () => {
+  const { sockets } = fakeSockets([
+    () => new Promise(() => {}),
+    async () => group(GROUP, 'Daycare'),
+  ]);
+  const { db, queued } = await startDaemon();
+  await expect.poll(() => sockets.length).toBe(1);
+  sockets[0]!.ev.emit('connection.update', { connection: 'open' });
+  const messages = ['A', 'UNRELATED', 'B'].flatMap((id) =>
+    photo(id, id === 'UNRELATED' ? '120363000000000009@g.us' : GROUP)['messages.upsert'].messages,
+  );
+  sockets[0]!.deliver({ 'messages.upsert': { type: 'append', messages } });
+  sockets[0]!.ev.emit('connection.update', { connection: 'close' });
+  await expect.poll(() => (pass(1_000), sockets.length)).toBe(2);
+  sockets[1]!.ev.emit('connection.update', { connection: 'open' });
+  await expect.poll(queued).toEqual([`${GROUP}:A`, `${GROUP}:B`]);
+  expect(sockets).toHaveLength(2);
+  db.close();
+});
+
+it('uses an open replacement connection for authorized expired media before its group lookup completes', async () => {
+  const { sockets } = fakeSockets([
+    async () => group(GROUP, 'Daycare'),
+    () => new Promise(() => {}),
+  ]);
+  const { db, queued } = await startDaemon();
+  await expect.poll(() => sockets.length).toBe(1);
+  sockets[0]!.ev.emit('connection.update', { connection: 'open' });
+  sockets[0]!.deliver(photo('A'));
+  await expect.poll(queued).toEqual([`${GROUP}:A`]);
+  vi.mocked(downloadMediaMessage).mockImplementationOnce((async (m, _type, _options, ctx) => {
+    await ctx!.reuploadRequest(m);
+    return Buffer.from('expired photo');
+  }) as typeof downloadMediaMessage);
+  sockets[0]!.ev.emit('connection.update', { connection: 'close' });
+  sockets[0]!.deliver(photo('B'));
+  await expect.poll(() => (pass(1_000), sockets.length)).toBe(2);
+  sockets[1]!.ev.emit('connection.update', { connection: 'open' });
+  await expect.poll(() => sockets[1]!.updateMediaMessage.mock.calls.length).toBe(1);
+  await expect.poll(queued).toEqual([`${GROUP}:A`, `${GROUP}:B`]);
+  db.close();
+});
+
+it('never dispatches an expired request when the connection opens after its deadline', async () => {
+  const query = async () => group(GROUP, 'Daycare');
+  const { sockets } = fakeSockets([query, query]);
+  const { db, queued } = await startDaemon();
+  await expect.poll(() => sockets.length).toBe(1);
+  sockets[0]!.ev.emit('connection.update', { connection: 'open' });
+  sockets[0]!.deliver(photo('A'));
+  await expect.poll(queued).toEqual([`${GROUP}:A`]);
+  const reupload = vi.fn(async (m, _type, _options, ctx) => {
+    await ctx.reuploadRequest(m);
+    return Buffer.from('expired photo');
+  });
+  vi.mocked(downloadMediaMessage).mockImplementation(reupload as typeof downloadMediaMessage);
+  sockets[0]!.ev.emit('connection.update', { connection: 'close' });
+  sockets[0]!.deliver(photo('B'));
+  await expect.poll(() => reupload.mock.calls.length).toBe(1);
+  await expect.poll(() => (pass(1_000), sockets.length)).toBe(2);
+  await vi.advanceTimersByTimeAsync(61_000);
+  expect(sockets.flatMap(({ updateMediaMessage }) => updateMediaMessage.mock.calls)).toEqual([]);
+  sockets[1]!.ev.emit('connection.update', { connection: 'open' });
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(sockets.flatMap(({ updateMediaMessage }) => updateMediaMessage.mock.calls)).toEqual([]);
+  expect(queued()).toEqual([`${GROUP}:A`]);
   db.close();
 });

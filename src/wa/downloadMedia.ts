@@ -1,4 +1,9 @@
-import { downloadMediaMessage, type WAMessage, type WASocket } from '@whiskeysockets/baileys';
+import { downloadMediaMessage, type WAMessage } from '@whiskeysockets/baileys';
+
+/** The deadline covers waiting for a connection as well as the phone's answer. */
+export interface MediaRequester {
+  updateMediaMessage: (message: WAMessage, signal: AbortSignal) => Promise<WAMessage>;
+}
 
 export interface DownloadDeps {
   /** Injectable downloader for tests. */
@@ -19,7 +24,7 @@ const REUPLOAD_TIMEOUT_MS = 60_000;
  * for example because the connection was lost, the next try asks again.
  */
 export function mediaDownload(
-  sock: Pick<WASocket, 'updateMediaMessage'>,
+  sock: MediaRequester,
   message: WAMessage,
   { download = downloadMediaMessage, logger, reuploadTimeoutMs = REUPLOAD_TIMEOUT_MS }: DownloadDeps = {},
 ): () => Promise<Buffer> {
@@ -27,13 +32,17 @@ export function mediaDownload(
   const reuploadRequest = async (expired: WAMessage): Promise<WAMessage> => {
     if (gaveUp) throw new Error('media has expired, and the phone did not upload it again');
     let timer: NodeJS.Timeout | undefined;
+    const controller = new AbortController();
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         gaveUp = true;
-        reject(new Error('media has expired, and the phone did not upload it again in time'));
+        const error = new Error('media has expired, and the phone did not upload it again in time');
+        controller.abort(error);
+        reject(error);
       }, reuploadTimeoutMs);
     });
-    return Promise.race([sock.updateMediaMessage(expired), timeout]).finally(() => clearTimeout(timer));
+    const request = Promise.resolve().then(() => sock.updateMediaMessage(expired, controller.signal));
+    return Promise.race([request, timeout]).finally(() => clearTimeout(timer));
   };
   // Baileys needs a logger here, or it fails before asking. What it logs is replaced,
   // because it includes the sender's number.

@@ -24,6 +24,8 @@ import { OldestAnchors, startBackfill } from './sync/backfill.ts';
 import { handleBackfillMessage } from './sync/backfillIngest.ts';
 import { watchWhitelist } from './wa/whitelistWatch.ts';
 import { startWaClient } from './wa/client.ts';
+import { requestMediaReupload } from './wa/mediaReupload.ts';
+import type { MediaRequester } from './wa/downloadMedia.ts';
 import { warnIfExposed } from './util/access.ts';
 import { createGate } from './util/gate.ts';
 import { AlertStore } from './alert/alertStore.ts';
@@ -212,17 +214,20 @@ async function main(): Promise<void> {
   // joined or renamed while offline. Those already on it need not wait.
   let whitelistGate = createGate();
   const groupsKnown = new WeakSet<WASocket>();
-  const waitForGroups = async (sock: WASocket, jid?: string): Promise<void> => {
-    if (groupsKnown.has(sock) || (jid && whitelistJids.has(jid))) return;
-    await whitelistGate.wait();
+  const waitForGroups = async (jid?: string): Promise<void> => {
+    while (!(currentSock && groupsKnown.has(currentSock)) && !(jid && whitelistJids.has(jid))) {
+      await whitelistGate.wait();
+    }
   };
 
   // Messages held back by a connection that was lost are handled after that, and one
   // can take a while. So this uses the current connection, or waits for the next one.
-  const requests: Pick<WASocket, 'updateMediaMessage' | 'sendMessage'> = {
-    updateMediaMessage: async (m) => {
-      if (!currentSock?.ws.isOpen) await whitelistGate.wait();
-      return currentSock!.updateMediaMessage(m);
+  let connectionGate = createGate();
+  const requests: MediaRequester & Pick<WASocket, 'sendMessage'> = {
+    updateMediaMessage: async (m, signal) => {
+      while (!currentSock?.ws.isOpen) await connectionGate.wait(signal);
+      signal.throwIfAborted();
+      return requestMediaReupload(currentSock, m, signal);
     },
     sendMessage: (...args) => currentSock!.sendMessage(...args),
   };
@@ -297,7 +302,7 @@ async function main(): Promise<void> {
     onMessage: async (sock, m) => {
       noteWaActivity();
       const jid = m.key?.remoteJid ?? '';
-      await waitForGroups(sock, jid);
+      await waitForGroups(jid);
 
       // Zip archives dropped in the dedicated backfill group are imported, not
       // treated as normal media. Exact jid only: a group's subject is chosen by
@@ -323,7 +328,7 @@ async function main(): Promise<void> {
     },
     onHistory: config.backfill
       ? async (sock, messages) => {
-          await waitForGroups(sock);
+          await waitForGroups();
           const batchTally: Record<string, number> = {};
           for (const m of messages) {
             noteAnchor(m);
@@ -340,6 +345,8 @@ async function main(): Promise<void> {
       : undefined,
     onReady: async (sock) => {
       currentSock = sock;
+      connectionGate.open();
+      connectionGate = createGate();
       noteWaActivity();
       logger.info('ready — resolving groups');
 

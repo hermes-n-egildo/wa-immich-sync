@@ -1,10 +1,10 @@
-import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
+import type { WAMessage } from '@whiskeysockets/baileys';
 import type { AppConfig, MediaItem, MediaKind } from '../types.ts';
 import { withRetry, type RetryOpts } from '../util/retry.ts';
-import { mediaDownload, type DownloadDeps } from './downloadMedia.ts';
+import { mediaDownload, type DownloadDeps, type MediaRequester } from './downloadMedia.ts';
 
 /** Minimal shape of the socket bits the extractor needs (eases testing). */
-type DownloadSock = Pick<WASocket, 'updateMediaMessage'>;
+type DownloadSock = MediaRequester;
 
 export interface ExtractDeps extends DownloadDeps {
   logger?: DownloadDeps['logger'] & { error: (...args: unknown[]) => void };
