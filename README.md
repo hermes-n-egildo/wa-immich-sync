@@ -243,6 +243,9 @@ without holding up normal photos in the same delivery batch.
 If an import finishes before the connection opens, its summary waits for an open connection.
 Extracted temporary files are removed before that wait. A failed summary send is logged;
 it does not undo an import or report a queued import as failed.
+On a permanent WhatsApp logout, pending replies stop waiting. An already downloaded
+captionless ZIP uses `SINGLE_ALBUM_NAME` or `WhatsApp Backfill` if no group lookup completed;
+its files remain queued for Immich. Pair again to receive more WhatsApp messages.
 The configured backfill JID authorizes ZIP imports only; normal photos in that group still need
 to match `WHITELIST_GROUPS`.
 

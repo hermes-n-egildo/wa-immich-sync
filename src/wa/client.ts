@@ -80,6 +80,8 @@ export interface WaClientOptions {
   onCaughtUp?: (sock: WASocket) => void;
   /** The login data could not be read or saved during a connection, which ends it. */
   onLoginFailure?: () => void;
+  /** Terminal logout stops reconnects; release application waits for this link. */
+  onLoggedOut?: (sock: WASocket) => void;
   /**
    * Called with every message just before it is encrypted, including when a
    * member's device asks for one again. Returns what to send. Must not throw.
@@ -207,6 +209,9 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
       opts.logger.warn({ statusCode, loggedOut }, 'WhatsApp connection closed');
 
       if (loggedOut) {
+        try { opts.onLoggedOut?.(sock); } catch (err) {
+          opts.logger.error(err, 'onLoggedOut handler failed');
+        }
         opts.logger.error(
           { authDir: opts.authDir },
           'Logged out by WhatsApp. Stop the daemon, delete auth.db, auth.db-wal and auth.db-shm in the auth dir, and pair again.',

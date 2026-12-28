@@ -216,20 +216,25 @@ async function main(): Promise<void> {
   // The same on later connections, for groups not on the list yet: one may have been
   // joined or renamed while offline. Those already on it need not wait.
   let whitelistGate = createGate();
+  const terminalConnection = new AbortController();
   const groupsKnown = new WeakSet<WASocket>();
   const groupsReady = (jid?: string): boolean =>
     !!(currentSock?.ws.isOpen && groupsKnown.has(currentSock)) || !!(jid && whitelistJids.has(jid));
   const waitForGroups = async (jid?: string): Promise<void> => {
+    terminalConnection.signal.throwIfAborted();
     while (!groupsReady(jid)) {
-      await whitelistGate.wait();
+      await whitelistGate.wait(terminalConnection.signal);
     }
   };
 
   // Messages held back by a connection that was lost are handled after that, and one
   // can take a while. So this uses the current connection, or waits for the next one.
   let connectionGate = createGate();
-  const waitForSocket = async (signal?: AbortSignal): Promise<WASocket> => {
+  const waitForSocket = async (recoverySignal?: AbortSignal): Promise<WASocket> => {
+    const signal = recoverySignal ? AbortSignal.any([recoverySignal, terminalConnection.signal]) : terminalConnection.signal;
+    signal.throwIfAborted();
     while (!currentSock?.ws.isOpen) await connectionGate.wait(signal);
+    signal.throwIfAborted();
     return currentSock;
   };
   const mediaRequests = (allowed: (jid: string) => boolean): MediaRequester & Pick<WASocket, 'sendMessage'> => ({
@@ -356,6 +361,16 @@ async function main(): Promise<void> {
     onFrame: noteWaActivity,
     updateOutgoing: reactor?.updateOutgoing,
     onLoginFailure: reactor?.pause,
+    onLoggedOut: (sock) => {
+      // A late close from an older socket cannot terminate its open successor.
+      if (currentSock?.ws.isOpen && currentSock !== sock) return;
+      terminalConnection.abort(new Error('WhatsApp logged out; pair again'));
+      if (!backfillAlbumKnown) {
+        backfillAlbumKnown = true;
+        resolveFirstBackfillAlbum(backfillDefaultAlbum);
+        logger.warn({ album: backfillDefaultAlbum }, 'backfill: using fallback album after logout before first lookup');
+      }
+    },
     onCaughtUp: reactor?.caughtUp,
     onMessage: async (sock, m, delivery = m) => {
       noteWaActivity();
@@ -412,7 +427,7 @@ async function main(): Promise<void> {
         logger,
         onResolved: (resolved, groups) => {
           // A newer connection took over in the meantime, and looks them up itself.
-          if (currentSock !== sock) return;
+          if (currentSock !== sock || terminalConnection.signal.aborted) return;
           ingest.setGroups(resolved);
           whitelistJids.clear();
           for (const g of resolved) whitelistJids.add(g.jid);

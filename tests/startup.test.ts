@@ -723,3 +723,55 @@ it.each(['recovered', 'deadline', 'unavailable'])('resumes real ZIP phone recove
     expect(JSON.stringify(sockets[1]!.sendMessage.mock.calls)).toContain(result === 'recovered' ? 'Backfill queued' : 'Backfill failed');
   } finally { db.close(); }
 });
+
+it.each(['logout', 'transient'])('settles ZIP album and summary waits after %s without delaying shutdown', async (kind) => {
+  let failLookup!: (err: Error) => void;
+  let finishDownload!: () => void;
+  const { sockets } = fakeSockets([
+    () => new Promise((_, reject) => { failLookup = reject; }),
+    async () => group(GROUP, 'Daycare'),
+  ]);
+  const { db } = await startDaemon({ BACKFILL_GROUP_JID: ZIP_GROUP });
+  const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+  let shutdownStarted = false;
+  try {
+    await expect.poll(() => sockets.length).toBe(1);
+    sockets[0]!.ev.emit('connection.update', { connection: 'open' });
+    vi.mocked(downloadMediaMessage).mockResolvedValueOnce(zipBytes('captionless'));
+    sockets[0]!.deliver(archive('ALBUM_WAIT'));
+    await expect.poll(() => vi.mocked(downloadMediaMessage).mock.calls.length).toBe(1);
+    vi.mocked(downloadMediaMessage).mockImplementationOnce(() => new Promise((resolve) => {
+      finishDownload = () => resolve(zipBytes('captioned'));
+    }));
+    sockets[0]!.deliver(archive('SUMMARY_WAIT', 'Explicit'));
+    await expect.poll(() => typeof finishDownload).toBe('function');
+    failLookup(new Error('Connection Closed'));
+    sockets[0]!.ev.emit('connection.update', { connection: 'close', lastDisconnect: {
+      error: { output: { statusCode: kind === 'logout' ? 401 : 500 } },
+    } });
+    finishDownload();
+    if (kind === 'transient') {
+      await expect.poll(() => (pass(1_000), sockets.length)).toBe(2);
+      sockets[1]!.ev.emit('connection.update', { connection: 'open' });
+      await expect.poll(() => sockets[1]!.sendMessage.mock.calls.length).toBe(2);
+    }
+    const albums = () => db.prepare('SELECT album_name FROM outbox ORDER BY album_name').pluck().all();
+    await expect.poll(albums, { timeout: 500 }).toEqual(kind === 'logout' ? ['Explicit', 'WhatsApp Backfill'] : ['Daycare', 'Explicit']);
+    if (kind === 'logout') {
+      expect(sockets).toHaveLength(1);
+      expect(sockets[0]!.sendMessage).not.toHaveBeenCalled();
+    }
+    const before = signalListeners.get('SIGTERM')!;
+    const ownShutdown = process.listeners('SIGTERM').find((listener) => !before.has(listener))!;
+    shutdownStarted = true;
+    ownShutdown('SIGTERM');
+    // No clock advance: pending ZIP jobs must not consume the eight-second grace.
+    await expect.poll(() => exit.mock.calls.length, { timeout: 500 }).toBe(1);
+    expect(exit).toHaveBeenCalledWith(0);
+  } finally {
+    finishDownload?.();
+    if (shutdownStarted && exit.mock.calls.length === 0) await vi.advanceTimersByTimeAsync(8_000);
+    exit.mockRestore();
+    db.close();
+  }
+});
