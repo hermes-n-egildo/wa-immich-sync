@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import makeWASocket, {
   addTransactionCapability,
   DEFAULT_CONNECTION_CONFIG,
+  generateSignalPubKey,
   getNextPreKeys,
   initAuthCreds,
   proto,
@@ -88,6 +89,43 @@ it('makes saved login data survive a power loss', async () => {
   expect(database.pragma('synchronous', { simple: true })).toBe(2); // FULL
 });
 
+it('can send with the session records Baileys writes, including after reopening the login', async () => {
+  const dir = newDir();
+  const errors = vi.spyOn(logger, 'error');
+  const failed = vi.fn();
+  const login = await openLogin(dir, logger, failed);
+  const makeRepository = (state: AuthenticationState) => DEFAULT_CONNECTION_CONFIG.makeSignalRepository({
+    creds: state.creds,
+    keys: addTransactionCapability(state.keys, logger, DEFAULT_CONNECTION_CONFIG.transactionOpts),
+  }, logger);
+  const sender = makeRepository(login.state);
+  const peer = await openLogin(newDir(), logger, failed);
+  const recipient = makeRepository(peer.state);
+  const { creds } = peer.state;
+  const jid = '15550000002:1@s.whatsapp.net';
+  await sender.injectE2ESession({
+    jid,
+    session: {
+      registrationId: creds.registrationId,
+      identityKey: generateSignalPubKey(creds.signedIdentityKey.public),
+      signedPreKey: {
+        keyId: creds.signedPreKey.keyId,
+        publicKey: generateSignalPubKey(creds.signedPreKey.keyPair.public),
+        signature: creds.signedPreKey.signature,
+      },
+    },
+  });
+  for (const reopen of [false, true]) {
+    const repo = reopen ? makeRepository((await openLogin(dir, logger, failed)).state) : sender;
+    const data = Buffer.from('reaction');
+    const sent = await repo.encryptMessage({ jid, data });
+    const received = await recipient.decryptMessage({ jid: '15550000001:1@s.whatsapp.net', ...sent });
+    expect(Buffer.from(received)).toEqual(data);
+  }
+  expect(errors).not.toHaveBeenCalled();
+  expect(failed).not.toHaveBeenCalled();
+});
+
 it('keeps login data private, also what an earlier version left readable', async () => {
   const dir = join(newDir(), 'auth');
   mkdirSync(dir);
@@ -122,18 +160,18 @@ it('keeps files private where a default ACL overrides the umask', async ({ skip 
   ]);
 });
 
-it.each([
-  { damage: 'cut short', sql: `value = 'c2VjcmV0"}'` },
-  { damage: 'of the wrong form', sql: `value = replace(value, '"Buffer"', '"Cuffer"')` },
-])('ignores a key that is $damage without quoting it, so that Baileys asks for a new one', async ({ sql }) => {
+it.each((['sender-key', 'session', 'identity-key'] as const).flatMap((type) => [
+  { type, damage: 'cut short', sql: `value = 'c2VjcmV0"}'` },
+  { type, damage: 'of the wrong form', sql: `value = replace(value, '"Buffer"', '"Cuffer"')` },
+]))('ignores a $type that is $damage without quoting it, so that Baileys asks for a new one', async ({ type, sql }) => {
   const errors = vi.spyOn(logger, 'error');
   const dir = newDir();
   const sock = await start(dir);
   const { keys } = auth();
-  await keys.set({ 'sender-key': { a: Buffer.from('secret'), b: Buffer.from('good') } });
+  await keys.set({ [type]: { a: Buffer.from('secret'), b: Buffer.from('good') } });
   openDb(join(dir, 'auth.db')).exec(`UPDATE signal_keys SET ${sql} WHERE id = 'a'`).close();
-  expect(await keys.get('sender-key', ['a', 'b'])).toEqual({ b: Buffer.from('good') });
-  expect(errors.mock.calls).toEqual([[{ type: 'sender-key' }, 'ignoring a damaged WhatsApp key']]);
+  expect(await keys.get(type, ['a', 'b'])).toEqual({ b: Buffer.from('good') });
+  expect(errors.mock.calls).toEqual([[{ type }, 'ignoring a damaged WhatsApp key']]);
   expect(sock.end).not.toHaveBeenCalled();
 });
 
