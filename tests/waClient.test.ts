@@ -151,6 +151,7 @@ describe('startWaClient reconnect scheduling', () => {
   it('invokes onReconnectScheduled when the connection closes for a non-logout reason', async () => {
     vi.useFakeTimers();
     const onReconnectScheduled = vi.fn();
+    const onLoggedOut = vi.fn();
 
     await startWaClient({
       authDir: '/tmp/does-not-matter',
@@ -158,11 +159,13 @@ describe('startWaClient reconnect scheduling', () => {
       logger,
       onMessage: () => {},
       onReconnectScheduled,
+      onLoggedOut,
     });
 
     close(sockAt(0), 500);
 
     expect(onReconnectScheduled).toHaveBeenCalledTimes(1);
+    expect(onLoggedOut).not.toHaveBeenCalled();
     expect(onReconnectScheduled).toHaveBeenCalledWith({
       attempt: 1,
       delayMs: expect.any(Number),
@@ -173,6 +176,7 @@ describe('startWaClient reconnect scheduling', () => {
   it('does not schedule a reconnect after a logout close', async () => {
     vi.useFakeTimers();
     const onReconnectScheduled = vi.fn();
+    const onLoggedOut = vi.fn();
 
     await startWaClient({
       authDir: '/tmp/does-not-matter',
@@ -180,11 +184,13 @@ describe('startWaClient reconnect scheduling', () => {
       logger,
       onMessage: () => {},
       onReconnectScheduled,
+      onLoggedOut,
     });
 
     close(sockAt(0), 401); // DisconnectReason.loggedOut, per the mock above
 
     expect(onReconnectScheduled).not.toHaveBeenCalled();
+    expect(onLoggedOut).toHaveBeenCalledExactlyOnceWith(sockAt(0));
     await vi.advanceTimersByTimeAsync(10 * 60_000);
     expect(sockFactory).toHaveBeenCalledTimes(1); // no reconnect socket created
   });

@@ -21,9 +21,11 @@ import { startDrain } from './sync/drain.ts';
 import { startReactions } from './sync/reactions.ts';
 import { ensureOutboxDirWritable, sweepOrphans } from './sync/staging.ts';
 import { OldestAnchors, startBackfill } from './sync/backfill.ts';
-import { handleBackfillMessage } from './sync/backfillIngest.ts';
+import { handleBackfillMessage, isBackfillArchive } from './sync/backfillIngest.ts';
 import { watchWhitelist } from './wa/whitelistWatch.ts';
 import { startWaClient } from './wa/client.ts';
+import { requestMediaReupload } from './wa/mediaReupload.ts';
+import type { MediaRequester } from './wa/downloadMedia.ts';
 import { warnIfExposed } from './util/access.ts';
 import { createGate } from './util/gate.ts';
 import { AlertStore } from './alert/alertStore.ts';
@@ -200,14 +202,111 @@ async function main(): Promise<void> {
   let backfill: { stop: () => void } | null = null;
 
   let backfillDefaultAlbum = config.singleAlbumName ?? 'WhatsApp Backfill';
+  let backfillAlbumKnown = false;
+  let resolveFirstBackfillAlbum!: (album: string) => void;
+  const firstBackfillAlbum = new Promise<string>((resolve) => { resolveFirstBackfillAlbum = resolve; });
 
   // WhatsApp can deliver the initial history batch ~200ms after connect —
   // before groupFetchAllParticipating() resolves the whitelist. Processing
   // against an empty whitelist drops real messages as "not whitelisted"
   // (photos queued while the host was off land exactly in that batch). Hold
-  // all message processing until the first whitelist resolution succeeds, even if
+  // live-media capture until the first whitelist resolution succeeds, even if
   // that takes another connection: WhatsApp does not send them again.
-  const whitelistGate = createGate();
+  //
+  // The same on later connections, for groups not on the list yet: one may have been
+  // joined or renamed while offline. Those already on it need not wait.
+  let whitelistGate = createGate();
+  const terminalConnection = new AbortController();
+  const groupsKnown = new WeakSet<WASocket>();
+  const groupsReady = (jid?: string): boolean =>
+    !!(currentSock?.ws.isOpen && groupsKnown.has(currentSock)) || !!(jid && whitelistJids.has(jid));
+  const waitForGroups = async (jid?: string): Promise<void> => {
+    // Logout cancels unresolved lookups, not capture already authorized by one.
+    while (!groupsReady(jid)) {
+      await whitelistGate.wait(terminalConnection.signal);
+    }
+  };
+
+  // Messages held back by a connection that was lost are handled after that, and one
+  // can take a while. So this uses the current connection, or waits for the next one.
+  let connectionGate = createGate();
+  const waitForSocket = async (recoverySignal?: AbortSignal): Promise<WASocket> => {
+    const signal = recoverySignal ? AbortSignal.any([recoverySignal, terminalConnection.signal]) : terminalConnection.signal;
+    signal.throwIfAborted();
+    while (!currentSock?.ws.isOpen) await connectionGate.wait(signal);
+    signal.throwIfAborted();
+    return currentSock;
+  };
+  const mediaRequests = (allowed: (jid: string) => boolean): MediaRequester & Pick<WASocket, 'sendMessage'> => ({
+    updateMediaMessage: async (m, signal, assertActive) => {
+      for (;;) {
+        const sock = await waitForSocket(signal);
+        assertActive();
+        const jid = m.key.remoteJid ?? '';
+        if (!allowed(jid)) {
+          throw new Error('media recovery group is no longer whitelisted');
+        }
+        try {
+          return await requestMediaReupload(sock, m, signal, assertActive);
+        } catch (err) {
+          assertActive();
+          // A phone's terminal answer remains final for a ZIP. A lost socket
+          // only interrupts the request: resume within the same recovery budget.
+          if (sock === currentSock && sock.ws.isOpen) throw err;
+        }
+      }
+    },
+    sendMessage: async (...args) => (await waitForSocket()).sendMessage(...args),
+  });
+  const requests = mediaRequests((jid) => whitelistJids.has(jid));
+  const zipRequests = mediaRequests((jid) => jid === config.backfillGroupJid);
+  const backgroundTasks = new Set<Promise<void>>();
+  function background(task: Promise<unknown>, label: string): Promise<void> {
+    const handled = task.then(() => {}).catch((err) => {
+      logger.warn({ err: (err as Error).message }, label);
+    }).finally(() => backgroundTasks.delete(handled));
+    backgroundTasks.add(handled);
+    return handled;
+  }
+  let zipImportTail: Promise<void> = Promise.resolve();
+  function serializeZipImport<T>(work: () => Promise<T>): Promise<T> {
+    const task = zipImportTail.then(work);
+    zipImportTail = task.then(() => {}, () => {});
+    return task;
+  }
+  const captureMedia = async (m: WAMessage) => {
+    noteAnchor(m);
+    const outcome = await ingest.ingest(requests, m);
+    if (outcome === 'queued') logger.info({ jid: m.key?.remoteJid }, 'live queued');
+    return outcome;
+  };
+  // Retain unknown-group messages without holding ready messages behind them.
+  // Keep each delivery's deferred captures sequential without coupling separate
+  // upserts or history events when the first lookup releases them together.
+  const deferredMediaTails = new WeakMap<object, Promise<void>>();
+  const captureDeferred = async (m: WAMessage, delivery: object): Promise<void> => {
+    const jid = m.key?.remoteJid ?? '';
+    for (;;) {
+      // Lookup waits are independent. Only ready captures join the delivery's
+      // chain, so an unresolved group cannot block one already authorized.
+      await waitForGroups(jid);
+      const previous = deferredMediaTails.get(delivery) ?? Promise.resolve();
+      const task = previous.then(async () => {
+        // A reconnect during the earlier capture can invalidate readiness.
+        // Release this turn before waiting for another lookup.
+        if (!groupsReady(jid)) return false;
+        await captureMedia(m);
+        return true;
+      });
+      deferredMediaTails.set(delivery, task.then(() => {}, () => {}));
+      if (await task) return;
+    }
+  };
+  const captureWhenReady = (m: WAMessage, delivery: object) => {
+    if (groupsReady(m.key?.remoteJid ?? '')) return captureMedia(m);
+    background(captureDeferred(m, delivery), 'deferred media process threw');
+    return Promise.resolve('deferred' as const);
+  };
 
   /** Everything that works from a list of the whitelisted groups, once that is known. */
   function watchGroups(sock: WASocket): void {
@@ -275,42 +374,50 @@ async function main(): Promise<void> {
     onFrame: noteWaActivity,
     updateOutgoing: reactor?.updateOutgoing,
     onLoginFailure: reactor?.pause,
+    onLoggedOut: (sock) => {
+      // A late close from an older socket cannot terminate its open successor.
+      if (currentSock?.ws.isOpen && currentSock !== sock) return;
+      terminalConnection.abort(new Error('WhatsApp logged out; pair again'));
+      if (!backfillAlbumKnown) {
+        backfillAlbumKnown = true;
+        resolveFirstBackfillAlbum(backfillDefaultAlbum);
+        logger.warn({ album: backfillDefaultAlbum }, 'backfill: using fallback album after logout before first lookup');
+      }
+    },
     onCaughtUp: reactor?.caughtUp,
-    onMessage: async (sock, m) => {
+    onMessage: async (sock, m, delivery = m) => {
       noteWaActivity();
-      await whitelistGate.wait();
       const jid = m.key?.remoteJid ?? '';
 
       // Zip archives dropped in the dedicated backfill group are imported, not
       // treated as normal media. Exact jid only: a group's subject is chosen by
       // whoever created it, so it must never authorize a download.
-      if (config.backfillGroupJid && jid === config.backfillGroupJid) {
-        const handled = await handleBackfillMessage(sock, m, {
+      if (config.backfillGroupJid && jid === config.backfillGroupJid && isBackfillArchive(m)) {
+        const admittedAlbum = backfillAlbumKnown ? Promise.resolve(backfillDefaultAlbum) : firstBackfillAlbum;
+        background(handleBackfillMessage(zipRequests, m, {
           outbox,
           dedup,
           outboxDir,
           logger,
           defaultAlbum: backfillDefaultAlbum,
-        });
-        if (handled) return;
+          resolveDefaultAlbum: () => admittedAlbum,
+          serializeImport: serializeZipImport,
+        }), 'backfill task failed');
+        return;
       }
 
-      noteAnchor(m);
       try {
-        const outcome = await ingest.ingest(sock, m);
-        if (outcome === 'queued') logger.info({ jid }, 'live queued');
+        await captureWhenReady(m, delivery);
       } catch (err) {
         logger.warn({ err: (err as Error).message }, 'live process threw');
       }
     },
     onHistory: config.backfill
       ? async (sock, messages) => {
-          await whitelistGate.wait();
           const batchTally: Record<string, number> = {};
           for (const m of messages) {
-            noteAnchor(m);
             try {
-              const o = await ingest.ingest(sock, m);
+              const o = await captureWhenReady(m, messages);
               batchTally[o] = (batchTally[o] ?? 0) + 1;
             } catch (err) {
               batchTally.throw = (batchTally.throw ?? 0) + 1;
@@ -322,6 +429,8 @@ async function main(): Promise<void> {
       : undefined,
     onReady: async (sock) => {
       currentSock = sock;
+      connectionGate.open();
+      connectionGate = createGate();
       noteWaActivity();
       logger.info('ready — resolving groups');
 
@@ -330,24 +439,31 @@ async function main(): Promise<void> {
         entries: config.whitelist,
         logger,
         onResolved: (resolved, groups) => {
+          // A newer connection took over in the meantime, and looks them up itself.
+          if (currentSock !== sock || terminalConnection.signal.aborted) return;
           ingest.setGroups(resolved);
           whitelistJids.clear();
           for (const g of resolved) whitelistJids.add(g.jid);
           if (resolved[0]) backfillDefaultAlbum = resolved[0].name;
+          if (!backfillAlbumKnown) {
+            backfillAlbumKnown = true;
+            resolveFirstBackfillAlbum(backfillDefaultAlbum);
+          }
           logger.info(
             { count: resolved.length, groups: resolved.map((g) => g.name) },
             'whitelist resolved',
           );
-          // Only here, so a failed lookup never reuses an older whitelist to
-          // post. Skipped if a newer connection took over in the meantime.
-          if (currentSock === sock) reactor?.connect(sock, whitelistJids);
+          // Only here, so a failed lookup never reuses an older whitelist to post.
+          reactor?.connect(sock, whitelistJids);
+          groupsKnown.add(sock);
           whitelistGate.open();
+          whitelistGate = createGate(); // for the next connection
 
           // Dedicated backfill group.
           if (config.backfillGroupJid && !groups.some((g) => g.id === config.backfillGroupJid)) {
             logger.warn({ jid: config.backfillGroupJid }, 'backfill group not among joined groups');
           }
-          if (currentSock === sock) watchGroups(sock);
+          watchGroups(sock);
         },
         // Capture keeps its groups until the next connection, as before: a
         // rename should stop us posting at once, but not cost anyone a photo.
@@ -392,9 +508,8 @@ async function main(): Promise<void> {
     healthMonitor.stop();
     reactor?.stop();
 
-    // Bounded, not unbounded: race drain.stop() against a timeout so a slow
-    // batch can't hang shutdown forever. `.unref()` the timer so it can never
-    // itself keep the process alive if drain.stop() wins the race first.
+    // Bound uploads and deferred capture/import work so a slow operation cannot
+    // hang shutdown forever. The timer itself must not keep the process alive.
     await new Promise<void>((resolveShutdown) => {
       let settled = false;
       const finish = (): void => {
@@ -403,11 +518,11 @@ async function main(): Promise<void> {
         resolveShutdown();
       };
       const timer = setTimeout(() => {
-        logger.warn({ timeoutMs: GRACEFUL_SHUTDOWN_TIMEOUT_MS }, 'drain.stop() timed out; closing anyway');
+        logger.warn({ timeoutMs: GRACEFUL_SHUTDOWN_TIMEOUT_MS }, 'pending work timed out; closing anyway');
         finish();
       }, GRACEFUL_SHUTDOWN_TIMEOUT_MS);
       timer.unref();
-      void drain.stop().finally(() => {
+      void Promise.allSettled([drain.stop(), ...backgroundTasks]).then(() => {
         clearTimeout(timer);
         finish();
       });

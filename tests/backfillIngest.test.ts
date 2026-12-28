@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -19,8 +19,46 @@ function zipWith(files: Record<string, Buffer>): Buffer {
 
 let dirs: string[] = [];
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const d of dirs) rmSync(d, { recursive: true, force: true });
   dirs = [];
+});
+
+it.each(['valid', 'invalid'])('removes %s ZIP extraction before waiting on its summary', async (kind) => {
+  const buffer = kind === 'valid' ? zipWith({ 'IMG-20240101-WA0001.jpg': Buffer.from('photo') }) : Buffer.from('broken ZIP');
+  const deps = makeDeps({ download: vi.fn(async () => buffer) });
+  const scratch = mkdtempSync(join(tmpdir(), 'backfill-summary-'));
+  dirs.push(scratch);
+  vi.stubEnv('TMPDIR', scratch);
+  let release!: () => void;
+  const sendMessage = vi.fn(() => new Promise<void>((resolve) => { release = resolve; }));
+  const handled = handleBackfillMessage({ updateMediaMessage: vi.fn(), sendMessage } as never, zipMsg('Album'), deps as never);
+  try {
+    await expect.poll(() => sendMessage.mock.calls.length).toBe(1);
+    expect(readdirSync(scratch)).toEqual([]);
+    expect(deps.outbox.due(Date.now(), 10)).toHaveLength(kind === 'valid' ? 1 : 0);
+  } finally {
+    release?.();
+    await handled;
+    deps.dedup.close();
+  }
+});
+
+it.each(['valid', 'invalid'])('keeps %s import results separate from a failed summary send', async (kind) => {
+  const buffer = kind === 'valid' ? zipWith({ 'IMG-20240101-WA0001.jpg': Buffer.from('photo') }) : Buffer.from('broken ZIP');
+  const ownLogger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+  const deps = makeDeps({ download: vi.fn(async () => buffer), logger: ownLogger });
+  const sendMessage = vi.fn(async () => { throw new Error('Connection Closed'); });
+  try {
+    const outcome = await handleBackfillMessage({ updateMediaMessage: vi.fn(), sendMessage } as never, zipMsg('Album'), deps as never).catch((err: Error) => err);
+    expect(outcome).toBe(true);
+    expect(sendMessage).toHaveBeenCalledOnce();
+    const attempted = (sendMessage.mock.calls as unknown as [string, { text: string }][])[0]![1].text;
+    expect(attempted).toContain(kind === 'valid' ? 'Backfill queued' : 'Backfill failed');
+    expect(deps.outbox.due(Date.now(), 10)).toHaveLength(kind === 'valid' ? 1 : 0);
+    expect(ownLogger.warn).toHaveBeenCalledWith(expect.anything(), 'backfill: could not send import result');
+    if (kind === 'valid') expect(ownLogger.error).not.toHaveBeenCalled();
+  } finally { deps.dedup.close(); }
 });
 
 function makeDeps(overrides: Partial<Record<string, unknown>> = {}) {
@@ -100,5 +138,19 @@ describe('handleBackfillMessage', () => {
     // reply must report it as "already queued", never "already in Immich".
     expect(calls[0][1].text).toContain('already queued: 1');
     expect(calls[0][1].text).toContain('already in Immich: 0');
+  });
+
+  it('reports a failure when the zip has expired and the phone does not answer', async () => {
+    const download = vi.fn((m: WAMessage, _type: unknown, _options: unknown, ctx: { reuploadRequest: (m: WAMessage) => Promise<WAMessage> }) =>
+      ctx.reuploadRequest(m),
+    );
+    const deps = makeDeps({ download, reuploadTimeoutMs: 20 });
+    const sendMessage = vi.fn(async () => {});
+    const sock = { updateMediaMessage: () => new Promise(() => {}), sendMessage } as never;
+
+    expect(await handleBackfillMessage(sock, zipMsg(), deps as never)).toBe(true);
+    expect(sendMessage).toHaveBeenCalledExactlyOnceWith('backfill@g.us', {
+      text: expect.stringContaining('media has expired'),
+    });
   });
 });

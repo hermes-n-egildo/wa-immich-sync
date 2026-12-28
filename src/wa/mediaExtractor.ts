@@ -1,16 +1,12 @@
-import { downloadMediaMessage, type WAMessage, type WASocket } from '@whiskeysockets/baileys';
+import type { WAMessage } from '@whiskeysockets/baileys';
 import type { AppConfig, MediaItem, MediaKind } from '../types.ts';
-import { withRetry, type RetryOpts } from '../util/retry.ts';
+import { mediaDownload, type DownloadDeps, type MediaRequester } from './downloadMedia.ts';
 
 /** Minimal shape of the socket bits the extractor needs (eases testing). */
-type DownloadSock = Pick<WASocket, 'updateMediaMessage'>;
+type DownloadSock = MediaRequester;
 
-export interface ExtractDeps {
-  /** Injectable downloader for tests. */
-  download?: typeof downloadMediaMessage;
-  logger?: { error: (...args: unknown[]) => void };
-  /** Override download retry behaviour (mainly for tests). */
-  retry?: RetryOpts;
+export interface ExtractDeps extends DownloadDeps {
+  logger?: DownloadDeps['logger'] & { error: (...args: unknown[]) => void };
 }
 
 type AnyMessage = Record<string, any> | null | undefined;
@@ -68,16 +64,10 @@ export async function extractMedia(
   // Retry transient failures (Baileys media timeouts) so a single blip doesn't
   // permanently drop the image.
   const normalized = { key: m.key, message: content } as WAMessage;
-  const download = deps.download ?? downloadMediaMessage;
-  const buffer = (await withRetry(
-    () =>
-      download(
-        normalized,
-        'buffer',
-        {},
-        { reuploadRequest: sock.updateMediaMessage } as never,
-      ) as Promise<Buffer>,
-    {
+  const buffer = await mediaDownload(sock, normalized, {
+    ...deps,
+    retry: {
+      retries: 3,
       ...deps.retry,
       onRetry: (err, attempt) =>
         deps.logger?.error(
@@ -85,7 +75,7 @@ export async function extractMedia(
           'media download retry',
         ),
     },
-  )) as Buffer;
+  })();
 
   const tsRaw = m.messageTimestamp;
   const tsSec = typeof tsRaw === 'number' ? tsRaw : Number(tsRaw ?? 0);

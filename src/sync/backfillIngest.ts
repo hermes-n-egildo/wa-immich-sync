@@ -2,7 +2,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import AdmZip from 'adm-zip';
-import { downloadMediaMessage, type WAMessage, type WASocket } from '@whiskeysockets/baileys';
+import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
+import { mediaDownload, type DownloadDeps, type MediaRequester } from '../wa/downloadMedia.ts';
 import type { DedupStore } from './dedupStore.ts';
 import type { OutboxStore } from './outboxStore.ts';
 import { importFolder } from './importFolder.ts';
@@ -15,15 +16,17 @@ type IngestLogger = {
   error: (...a: unknown[]) => void;
 };
 
-export interface BackfillIngestDeps {
+export interface BackfillIngestDeps extends DownloadDeps {
   outbox: Pick<OutboxStore, 'has' | 'enqueue'>;
   dedup: Pick<DedupStore, 'has'>;
   outboxDir: string;
   logger: IngestLogger;
   /** Album used when a zip arrives with no caption. */
   defaultAlbum: string;
-  /** Injectable downloader for tests. */
-  download?: typeof downloadMediaMessage;
+  /** Resolve the current default after downloading a captionless ZIP. */
+  resolveDefaultAlbum?: () => Promise<string>;
+  /** Protect shared staged paths without blocking other downloads or album waits. */
+  serializeImport?: <T>(work: () => Promise<T>) => Promise<T>;
 }
 
 /** Locate a documentMessage through the common WhatsApp wrappers. */
@@ -48,7 +51,12 @@ function isZip(doc: NonNullable<AnyMsg>): boolean {
   return name.toLowerCase().endsWith('.zip') || mime.includes('zip');
 }
 
-type DownloadSock = Pick<WASocket, 'updateMediaMessage' | 'sendMessage'>;
+export function isBackfillArchive(m: WAMessage): boolean {
+  const found = findDocument(m.message as AnyMsg);
+  return !!found?.doc && isZip(found.doc);
+}
+
+type DownloadSock = MediaRequester & Pick<WASocket, 'sendMessage'>;
 
 /**
  * Handle a message in the dedicated backfill group. If it carries a `.zip`
@@ -67,52 +75,52 @@ export async function handleBackfillMessage(
   const found = findDocument(m.message as AnyMsg);
   if (!found?.doc || !isZip(found.doc)) return false;
 
-  const albumName = found.caption?.trim() || deps.defaultAlbum;
+  const caption = found.caption?.trim();
   const fileName: string = found.doc.fileName ?? 'archive.zip';
-  deps.logger.info({ fileName, album: albumName }, 'backfill: zip received, downloading');
+  deps.logger.info({ fileName }, 'backfill: zip received, downloading');
 
-  const tmp = mkdtempSync(join(tmpdir(), 'wa-backfill-'));
+  let summary: string;
   try {
-    const download = deps.download ?? downloadMediaMessage;
     const normalized = { key: m.key, message: { documentMessage: found.doc } } as WAMessage;
-    const buffer = (await download(
-      normalized,
-      'buffer',
-      {},
-      { reuploadRequest: sock.updateMediaMessage } as never,
-    )) as Buffer;
-
-    deps.logger.info({ bytes: buffer.length }, 'backfill: unzipping');
-    new AdmZip(buffer).extractAllTo(tmp, /* overwrite */ true);
-
-    const stats = await importFolder(tmp, {
-      outbox: deps.outbox,
-      dedup: deps.dedup,
-      outboxDir: deps.outboxDir,
-      albumName,
-      logger: deps.logger,
-    });
+    const buffer = await mediaDownload(sock, normalized, deps)();
+    const albumName = caption || (deps.resolveDefaultAlbum ? await deps.resolveDefaultAlbum() : deps.defaultAlbum);
+    const importArchive = async () => {
+      const tmp = mkdtempSync(join(tmpdir(), 'wa-backfill-'));
+      try {
+        deps.logger.info({ bytes: buffer.length }, 'backfill: unzipping');
+        new AdmZip(buffer).extractAllTo(tmp, /* overwrite */ true);
+        return await importFolder(tmp, {
+          outbox: deps.outbox,
+          dedup: deps.dedup,
+          outboxDir: deps.outboxDir,
+          albumName,
+          logger: deps.logger,
+        });
+      } finally {
+        try { rmSync(tmp, { recursive: true, force: true }); } catch (err) {
+          deps.logger.error({ err: (err as Error).message }, 'backfill: temporary file cleanup failed');
+        }
+      }
+    };
+    const stats = await (deps.serializeImport ? deps.serializeImport(importArchive) : importArchive());
     deps.logger.info({ ...stats, album: albumName }, 'backfill: import complete');
 
-    if (jid) {
-      // "already in Immich" and "already queued" are kept separate — the
-      // latter is staged but NOT yet uploaded, and folding it into one
-      // "already-synced" counter would tell the operator hundreds of photos
-      // are safe in Immich when they are only sitting in the outbox waiting
-      // on a drain that may be hours behind.
-      const summary =
-        `Backfill queued -> album "${albumName}"\n` +
-        `queued: ${stats.queued}, already in Immich: ${stats.skippedSynced}, ` +
-        `already queued: ${stats.skippedQueued}, non-media: ${stats.skippedType}, ` +
-        `errors: ${stats.errors}\n` +
-        `Uploading to Immich in the background.`;
-      await sock.sendMessage(jid, { text: summary });
-    }
+    // A queued file is on disk, but has not reached Immich yet.
+    summary =
+      `Backfill queued -> album "${albumName}"\n` +
+      `queued: ${stats.queued}, already in Immich: ${stats.skippedSynced}, ` +
+      `already queued: ${stats.skippedQueued}, non-media: ${stats.skippedType}, ` +
+      `errors: ${stats.errors}\n` +
+      `Uploading to Immich in the background.`;
   } catch (err) {
     deps.logger.error({ err: (err as Error).message }, 'backfill: ingest failed');
-    if (jid) await sock.sendMessage(jid, { text: `❌ Backfill failed: ${(err as Error).message}` });
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    summary = `❌ Backfill failed: ${(err as Error).message}`;
+  }
+  if (jid) {
+    try { await sock.sendMessage(jid, { text: summary }); } catch (err) {
+      // Notification failure cannot change an already committed import result.
+      deps.logger.warn({ err: (err as Error).message }, 'backfill: could not send import result');
+    }
   }
   return true;
 }

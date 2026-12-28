@@ -88,6 +88,9 @@ async function deliverZip(groups: Array<{ id: string; subject: string }>, from: 
   const sock = fakeSock(groups);
   await opts.onReady(sock);
   await opts.onMessage(sock, zipMessage(from));
+  if (process.env.BACKFILL_GROUP_JID === from) {
+    await vi.waitFor(() => expect(sock.sendMessage).toHaveBeenCalledOnce());
+  }
 
   const db = new Database(dbPath, { readonly: true });
   const { n } = db.prepare('SELECT COUNT(*) AS n FROM outbox').get() as { n: number };

@@ -9,6 +9,8 @@ export interface RetryOpts {
   maxDelayMs?: number;
   /** Called before each retry sleep, with the error and the upcoming attempt number. */
   onRetry?: (err: unknown, attempt: number) => void;
+  /** Return false for a terminal failure that another attempt cannot recover. */
+  shouldRetry?: (err: unknown) => boolean;
   /** Injectable sleep (eases testing). */
   sleep?: (ms: number) => Promise<void>;
 }
@@ -32,7 +34,7 @@ export async function withRetry<T>(fn: () => Promise<T>, opts: RetryOpts = {}): 
       return await fn();
     } catch (err) {
       lastErr = err;
-      if (attempt === retries) break;
+      if (attempt === retries || opts.shouldRetry?.(err) === false) break;
       opts.onRetry?.(err, attempt + 1);
       await sleep(backoffDelayMs(attempt, { baseMs: baseDelayMs, maxMs: opts.maxDelayMs }));
     }

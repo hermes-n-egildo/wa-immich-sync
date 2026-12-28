@@ -207,6 +207,18 @@ unless a newer matching rename confirms the name on this connection. A group tha
 did not match when the connection opened is picked up at the next reconnect. Files
 that come from a chat export get no reactions.
 
+## Media that arrives late
+
+WhatsApp deletes media from its servers after some time. If a photo or video is already gone when
+its message arrives, for example after the bot was off for weeks, the bot asks the phone of its own
+WhatsApp account to upload it again. That phone must be online and still have the file. The bot
+keeps one minute for recovery, including phone requests, connection waits, retry delays and further
+media downloads, then logs an error and goes on with the next message. A timed-out request is cancelled;
+reconnecting later does not send it again. A phone request interrupted by a lost connection resumes
+on the replacement connection within that same minute, including for a backfill ZIP.
+If a newer group lookup excludes the group while a
+download is pending, the bot stops recovery and discards those bytes before queueing an upload.
+
 ## Backfill (older media)
 
 WhatsApp only delivers a limited, recent slice of history to a newly linked device, and it
@@ -221,8 +233,21 @@ membership cannot be pulled through the live connection at all. Two reliable opt
 2. On a phone that **has** the photos: WhatsApp → the source chat → **Export chat → Attach Media**.
 3. Send the resulting `.zip` into the backfill group **as a Document** (not as photos — documents
    are not recompressed, so original files and dates are preserved). Optionally set the message
-   **caption** to the target album name (otherwise a default album is used).
+   **caption** to the target album name. The default is the first resolved whitelist group's name;
+   until a matching group is found, it is `SINGLE_ALBUM_NAME` or `WhatsApp Backfill`. On first connection,
+   a captionless ZIP downloads immediately and waits for the group lookup before choosing its album.
 4. The bot downloads, unzips, imports every photo/video, and replies with a summary.
+
+ZIP downloads and album lookups proceed independently. Imports write files one at a time,
+without holding up normal photos in the same delivery batch.
+If an import finishes before the connection opens, its summary waits for an open connection.
+Extracted temporary files are removed before that wait. A failed summary send is logged;
+it does not undo an import or report a queued import as failed.
+On a permanent WhatsApp logout, pending replies stop waiting. An already downloaded
+captionless ZIP uses `SINGLE_ALBUM_NAME` or `WhatsApp Backfill` if no group lookup completed;
+its files remain queued for Immich. Pair again to receive more WhatsApp messages.
+The configured backfill JID authorizes ZIP imports only; normal photos in that group still need
+to match `WHITELIST_GROUPS`.
 
 ### Option B — import a folder directly (CLI)
 
