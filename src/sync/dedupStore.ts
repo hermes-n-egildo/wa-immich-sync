@@ -28,7 +28,8 @@ export class DedupStore {
         status          TEXT NOT NULL,
         created_at      INTEGER NOT NULL,
         PRIMARY KEY(target_id, source, message_id)
-      )
+      );
+      CREATE INDEX IF NOT EXISTS idx_synced_message ON synced(source, message_id);
     `);
     // Additive, idempotent migration. `created_at` records when a row was
     // *synced*; gap detection needs when the message was *sent*, and the two
@@ -41,6 +42,11 @@ export class DedupStore {
     if (!columns.some((c) => c.name === 'captured_at')) {
       this.db.exec('ALTER TABLE synced ADD COLUMN captured_at INTEGER');
     }
+  }
+
+  /** Live history must not recapture an existing WhatsApp message under a new owner. */
+  hasAnyTarget(messageId: string): boolean {
+    return this.db.prepare("SELECT 1 FROM synced WHERE message_id = ? AND source = 'whatsapp' LIMIT 1").get(messageId) !== undefined;
   }
 
   has(messageId: string, targetId = 'default'): boolean {

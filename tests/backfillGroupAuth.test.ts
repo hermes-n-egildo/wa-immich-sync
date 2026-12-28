@@ -19,8 +19,10 @@ const BACKFILL_NAME = 'wa-immich-backfill';
 const mocks = vi.hoisted(() => ({
   startWaClient: vi.fn(),
   download: vi.fn(),
+  reupload: vi.fn(),
 }));
 
+vi.mock('../src/wa/mediaReupload.ts', () => ({ requestMediaReupload: mocks.reupload }));
 vi.mock('../src/wa/client.ts', () => ({ startWaClient: mocks.startWaClient }));
 vi.mock('@whiskeysockets/baileys', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@whiskeysockets/baileys')>()),
@@ -62,6 +64,7 @@ beforeEach(() => {
   vi.resetModules();
   mocks.startWaClient.mockReset().mockResolvedValue(undefined);
   mocks.download.mockReset().mockResolvedValue(zipBuffer());
+  mocks.reupload.mockReset().mockImplementation(async (_sock, m) => m);
   vi.stubEnv('WHITELIST_GROUPS', '111@g.us');
   vi.stubEnv('BACKFILL', 'false');
   vi.stubEnv('BACKFILL_GROUP_NAME', '');
@@ -160,4 +163,56 @@ it('routes trusted ZIP groups independently on one WhatsApp connection and ignor
     expect(rows.map((r) => r.target_id)).toEqual(['alice', 'bob']); expect(rows[0]!.file_path).not.toBe(rows[1]!.file_path);
     expect(rows.map((r) => r.album_name)).toEqual(['Sender Album', 'Sender Album']); expect(mocks.download).toHaveBeenCalledTimes(2);
   } finally { db.close(); }
+});
+
+
+it.each([true, false])('recovers an expired routed ZIP only with backfill permission (%s)', async (allowed) => {
+  writeFileSync(join(dir, 'alice'), 'fake-key', { mode: 0o600 });
+  const file = join(dir, 'routing.json');
+  writeFileSync(file, JSON.stringify({ version: 1, targets: { alice: { apiKeyFile: 'alice' } },
+    routes: { [APPROVED]: { target: 'alice', backfill: allowed } } }));
+  vi.stubEnv('IMMICH_ROUTING_FILE', file);
+  // The legacy grant must not bypass a denied route.
+  vi.stubEnv('BACKFILL_GROUP_JID', APPROVED);
+  mocks.download.mockImplementation(async (m, _kind, _opts, { reuploadRequest }) => {
+    await reuploadRequest(m);
+    return zipBuffer();
+  });
+  await import('../src/index.ts');
+  await vi.waitFor(() => expect(mocks.startWaClient).toHaveBeenCalledOnce());
+  const opts = mocks.startWaClient.mock.calls[0]![0];
+  const sock = fakeSock([{ id: APPROVED, subject: 'Approved' }]);
+  await opts.onReady(sock);
+  await opts.onMessage(sock, zipMessage(APPROVED));
+  if (allowed) await vi.waitFor(() => expect(sock.sendMessage).toHaveBeenCalledOnce());
+  expect(mocks.reupload).toHaveBeenCalledTimes(allowed ? 1 : 0);
+  expect(mocks.download).toHaveBeenCalledTimes(allowed ? 1 : 0);
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    expect(db.prepare('SELECT target_id FROM outbox').all()).toEqual(allowed ? [{ target_id: 'alice' }] : []);
+  } finally { db.close(); }
+});
+
+it('retains a failed routed ZIP recovery as an import failure without queueing or claiming success', async () => {
+  writeFileSync(join(dir, 'alice'), 'fake-key', { mode: 0o600 });
+  const file = join(dir, 'routing.json');
+  writeFileSync(file, JSON.stringify({ version: 1, targets: { alice: { apiKeyFile: 'alice' } },
+    routes: { [APPROVED]: { target: 'alice', backfill: true } } }));
+  vi.stubEnv('IMMICH_ROUTING_FILE', file);
+  mocks.reupload.mockRejectedValue(new Error('the phone could not upload the expired media again'));
+  mocks.download.mockImplementation(async (m, _kind, _opts, { reuploadRequest }) => {
+    await reuploadRequest(m);
+    return zipBuffer();
+  });
+  await import('../src/index.ts');
+  await vi.waitFor(() => expect(mocks.startWaClient).toHaveBeenCalledOnce());
+  const opts = mocks.startWaClient.mock.calls[0]![0];
+  const sock = fakeSock([{ id: APPROVED, subject: 'Approved' }]);
+  await opts.onReady(sock);
+  await opts.onMessage(sock, zipMessage(APPROVED));
+  await vi.waitFor(() => expect(sock.sendMessage).toHaveBeenCalledOnce());
+  expect(mocks.reupload).toHaveBeenCalled();
+  expect(sock.sendMessage.mock.calls[0]).toEqual(expect.arrayContaining([APPROVED, expect.objectContaining({ text: expect.stringContaining('the phone could not upload') })]));
+  const db = new Database(dbPath, { readonly: true });
+  try { expect(db.prepare('SELECT COUNT(*) AS n FROM outbox').get()).toEqual({ n: 0 }); } finally { db.close(); }
 });

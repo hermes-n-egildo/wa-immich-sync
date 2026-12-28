@@ -20,8 +20,8 @@ type IngestLogger = {
 export interface IngestDeps {
   config: AppConfig;
   routes?: ReadonlyMap<string, AccountRoute>;
-  dedup: Pick<DedupStore, 'has'>;
-  outbox: Pick<OutboxStore, 'has' | 'enqueue'>;
+  dedup: Pick<DedupStore, 'hasAnyTarget'>;
+  outbox: Pick<OutboxStore, 'has' | 'hasAnyTarget' | 'enqueue'>;
   /** Directory staged media is written to. */
   outboxDir: string;
   logger: IngestLogger;
@@ -88,8 +88,10 @@ export function createIngest(deps: IngestDeps) {
   }
 
   /** True when this message is already recorded, synced or still queued. */
-  function known(messageId: string, targetId = 'default'): boolean {
-    return deps.dedup.has(messageId, targetId) || deps.outbox.has(messageId, targetId);
+  function known(messageId: string): boolean {
+    // Only live WhatsApp ingress is global. Explicit folder/ZIP imports retain
+    // account-scoped content dedup so an operator can import for both owners.
+    return deps.dedup.hasAnyTarget(messageId) || deps.outbox.hasAnyTarget(messageId);
   }
 
   async function ingestOne(sock: IngestSock, m: WAMessage): Promise<IngestOutcome> {
@@ -102,7 +104,7 @@ export function createIngest(deps: IngestDeps) {
     // Dedup BEFORE downloading. History/append batches replay already-handled
     // messages; downloading them first wastes bandwidth and hammers WhatsApp.
     const rawId = m.key?.id ?? '';
-    if (rawId && known(`${jid}:${rawId}`, targetId)) {
+    if (rawId && known(`${jid}:${rawId}`)) {
       deps.logger.debug?.({ messageId: `${jid}:${rawId}` }, 'dedup skip (pre-download)');
       return 'skipped-dedup';
     }
@@ -134,7 +136,7 @@ export function createIngest(deps: IngestDeps) {
       return 'skipped-no-media';
     }
 
-    return serialize(stageIdentity(item.messageId, targetId), async () => {
+    return serialize(item.messageId, async () => {
       // A replacement connection can exclude the group while bytes are in flight.
       // The latest completed lookup controls any new durable capture.
       group = whitelist.get(jid);
@@ -142,7 +144,7 @@ export function createIngest(deps: IngestDeps) {
 
       // Re-check after the download: a concurrent upsert ('notify' then 'append'
       // carrying the same message) may have queued it while we awaited the bytes.
-      if (known(item.messageId, targetId)) {
+      if (known(item.messageId)) {
         deps.logger.debug?.({ messageId: item.messageId }, 'dedup skip');
         return 'skipped-dedup';
       }

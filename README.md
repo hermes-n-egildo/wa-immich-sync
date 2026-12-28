@@ -216,7 +216,9 @@ account. Unconfigured groups are rejected before downloading media. Direct
 messages and routing by group name are not enabled in this mode.
 
 Each owner creates their own Immich API key with `asset.upload`, `album.read`,
-`album.create` and `albumAsset.create`. Put each key in a separate readable file
+`album.create`, `albumAsset.create` and `user.read`. The last permission verifies
+that a matching album belongs to the API-key owner; a same-name album shared by
+another user is never selected. Put each key in a separate readable file
 with mode `0600` or `0400` (no group/other access). The file contains only the key
 and an optional trailing newline. Keep keys out of Git and the routing JSON.
 
@@ -260,7 +262,9 @@ verify ⏳ changes to ✅ after the upload and album entry. Send only to groups 
 members have agreed to the configured destination.
 
 Queued rows remember their target and album, so editing a group route cannot
-redirect an existing upload. Each target has its own credentials and album cache;
+redirect an existing upload. Replayed live history already captured for any target
+is skipped; new messages follow the current route. Explicit ZIP/folder imports
+remain deduplicated per target. Each target has its own credentials and album cache;
 a rejected/missing account retains its files and retries without blocking healthy
 accounts. `npm run status` includes pending and synced counts by target.
 

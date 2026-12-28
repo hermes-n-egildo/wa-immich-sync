@@ -71,7 +71,7 @@ function setup(opts: SetupOpts | Partial<AppConfig> = {}) {
   const ing = createIngest({
     config: { ...config, ...o.config },
     dedup,
-    outbox: (o.outboxOverride ?? outbox) as never,
+    outbox: (o.outboxOverride ? { ...o.outboxOverride, hasAnyTarget: o.outboxOverride.has } : outbox) as never,
     outboxDir: dir,
     logger,
     extract: extract as never,

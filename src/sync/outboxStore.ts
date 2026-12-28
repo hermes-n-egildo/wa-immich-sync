@@ -80,6 +80,7 @@ export class OutboxStore {
         next_try_at INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(target_id, source, message_id)
       );
+      CREATE INDEX IF NOT EXISTS idx_outbox_message ON outbox(source, message_id);
       CREATE INDEX IF NOT EXISTS idx_outbox_ready ON outbox(target_id, next_try_at, created_at);
     `);
   }
@@ -107,6 +108,11 @@ export class OutboxStore {
         item.capturedAt,
         item.createdAt,
       );
+  }
+
+  /** Live history must not recapture an existing WhatsApp message under a new owner. */
+  hasAnyTarget(messageId: string): boolean {
+    return this.db.prepare("SELECT 1 FROM outbox WHERE message_id = ? AND source = 'whatsapp' LIMIT 1").get(messageId) !== undefined;
   }
 
   has(messageId: string, targetId = 'default'): boolean {

@@ -4,6 +4,8 @@ export interface ImmichClientOptions {
   baseUrl: string;
   apiKey: string;
   deviceId?: string;
+  /** Routed accounts only file into albums owned by the API-key user. Requires user.read. */
+  ownedAlbumsOnly?: boolean;
   /** Injectable fetch for tests. */
   fetchImpl?: typeof fetch;
 }
@@ -11,6 +13,8 @@ export interface ImmichClientOptions {
 interface AlbumSummary {
   id: string;
   albumName: string;
+  ownerId?: string;
+  albumUsers?: { role: string; user: { id: string } }[];
 }
 
 /** Everything Immich needs about an asset besides its bytes. */
@@ -28,6 +32,8 @@ export class ImmichClient {
   private readonly apiKey: string;
   private readonly deviceId: string;
   private readonly fetch: typeof fetch;
+  private readonly ownedAlbumsOnly: boolean;
+  private ownerId?: string;
   private readonly albumCache = new Map<string, string>(); // name -> id
 
   constructor(opts: ImmichClientOptions) {
@@ -35,6 +41,7 @@ export class ImmichClient {
     this.apiKey = opts.apiKey;
     this.deviceId = opts.deviceId ?? 'wa-immich-sync';
     this.fetch = opts.fetchImpl ?? fetch;
+    this.ownedAlbumsOnly = opts.ownedAlbumsOnly ?? false;
   }
 
   private headers(extra: Record<string, string> = {}): Record<string, string> {
@@ -100,10 +107,24 @@ export class ImmichClient {
     const cached = this.albumCache.get(name);
     if (cached) return cached;
 
+    // Checking the response owner works across Immich versions whose album
+    // filters differ. Do not trust a visible shared album's name as ownership.
+    if (this.ownedAlbumsOnly && !this.ownerId) {
+      const res = await this.fetch(`${this.baseUrl}/api/users/me`, { headers: this.headers() });
+      if (!res.ok) throw new Error('Immich album ownership check failed; user.read permission is required');
+      const user = await res.json() as { id?: string };
+      if (typeof user?.id !== 'string' || !user.id) throw new Error('Immich returned no account id');
+      this.ownerId = user.id;
+    }
     const listRes = await this.fetch(`${this.baseUrl}/api/albums`, { headers: this.headers() });
+    if (!listRes.ok && this.ownedAlbumsOnly) throw new Error('Immich owned-album lookup failed');
     if (listRes.ok) {
       const albums = (await listRes.json()) as AlbumSummary[];
-      const found = albums.find((a) => a.albumName === name);
+      const found = albums.find((a) => a.albumName === name && (!this.ownedAlbumsOnly || (
+        // Immich v2 supplies ownerId; v4 supplies albumUsers with an owner role.
+        typeof a.ownerId === 'string' ? a.ownerId === this.ownerId
+          : a.albumUsers?.some((entry) => entry.role === 'owner' && entry.user?.id === this.ownerId)
+      )));
       if (found) {
         this.albumCache.set(name, found.id);
         return found.id;
@@ -119,6 +140,7 @@ export class ImmichClient {
       throw new Error(`Immich create-album failed (${createRes.status}): ${await safeText(createRes)}`);
     }
     const album = (await createRes.json()) as { id: string };
+    if (typeof album?.id !== 'string' || !album.id) throw new Error('Immich create-album returned no album id');
     this.albumCache.set(name, album.id);
     return album.id;
   }

@@ -159,3 +159,41 @@ describe('ImmichClient', () => {
     await expect(c.ping()).rejects.toThrow(/503/);
   });
 });
+
+
+describe('owned album selection for routed accounts', () => {
+  it.each(['v2', 'v4'])('ignores another owner’s same-name shared album (%s)', async (version) => {
+    const album = (id: string, owner: string) => ({ id, albumName: 'Family', ...(version === 'v2'
+      ? { ownerId: owner } : { albumUsers: [{ role: 'owner', user: { id: owner } }] }) });
+    const fetchImpl = vi.fn(async (input: string | URL | Request) => {
+      if (String(input).endsWith('/users/me')) return jsonRes({ id: 'alice' });
+      return jsonRes([album('bob-shared', 'bob'), album('alice-owned', 'alice')]);
+    });
+    const client = new ImmichClient({ baseUrl: 'http://immich', apiKey: 'alice-key', ownedAlbumsOnly: true, fetchImpl: fetchImpl as typeof fetch });
+    expect(await client.ensureAlbum('Family')).toBe('alice-owned');
+    expect(await client.ensureAlbum('Family')).toBe('alice-owned');
+    expect(fetchImpl.mock.calls.filter(([url]) => String(url).endsWith('/users/me'))).toHaveLength(1);
+  });
+
+  it('creates an owned album when only a foreign same-name album is visible', async () => {
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).endsWith('/users/me')) return jsonRes({ id: 'alice' });
+      if (init?.method === 'POST') return jsonRes({ id: 'new-alice' });
+      return jsonRes([{ id: 'bob-shared', albumName: 'Family', ownerId: 'bob' }]);
+    });
+    const client = new ImmichClient({ baseUrl: 'http://immich', apiKey: 'alice-key', ownedAlbumsOnly: true, fetchImpl: fetchImpl as typeof fetch });
+    expect(await client.ensureAlbum('Family')).toBe('new-alice');
+    expect(fetchImpl.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+  });
+
+  it.each(['forbidden', 'missing-user-id', 'list-failed'])('fails without album writes when ownership cannot be established (%s)', async (failure) => {
+    const fetchImpl = vi.fn(async (input: string | URL | Request, _init?: RequestInit) => {
+      if (String(input).endsWith('/users/me')) return failure === 'forbidden'
+        ? jsonRes({}, false, 403) : jsonRes(failure === 'missing-user-id' ? {} : { id: 'alice' });
+      return jsonRes({}, false, 503);
+    });
+    const client = new ImmichClient({ baseUrl: 'http://immich', apiKey: 'alice-key', ownedAlbumsOnly: true, fetchImpl: fetchImpl as typeof fetch });
+    await expect(client.ensureAlbum('Family')).rejects.toThrow();
+    expect(fetchImpl.mock.calls.every(([, init]) => !init?.method)).toBe(true);
+  });
+});

@@ -21,10 +21,12 @@ let dir: string; let server: Server; let url: string;
 let failAlice: boolean; let heldAlice: (() => void) | undefined;
 let seen: { key: string; path: string; body: string }[];
 let databases: Database.Database[];
+let visibleAlbums: unknown[]; let denyIdentity: boolean;
 const routing = (): RoutingConfig => ({ files: [], targets: new Map([['alice', 'alice-key'], ['bob', 'bob-key']]),
   routes: new Map([['111@g.us', { target: 'alice', album: 'Family' }], ['222@g.us', { target: 'bob', album: 'Family' }]]) });
 const config = { whitelist: ['111@g.us', '222@g.us'], mediaTypes: ['image' as const], backfill: false, albumMode: 'per-group' as const };
 beforeEach(async () => {
+  visibleAlbums = []; denyIdentity = false;
   dir = mkdtempSync(join(tmpdir(), 'account-routing-')); databases = []; seen = []; failAlice = false; heldAlice = undefined;
   server = createServer(async (req, res) => {
     const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(Buffer.from(chunk));
@@ -32,8 +34,9 @@ beforeEach(async () => {
     seen.push({ key, path, body }); res.setHeader('content-type', 'application/json');
     if (key === 'alice-key' && failAlice) { res.statusCode = 401; res.end('private upstream echo alice-key'); return; }
     const finish = () => {
-      if (path === '/api/assets') res.end(JSON.stringify({ id: `${key}-asset`, status: 'created' }));
-      else if (path === '/api/albums' && req.method === 'GET') res.end('[]');
+      if (path === '/api/users/me') { res.statusCode = denyIdentity ? 403 : 200; res.end(JSON.stringify({ id: `${key}-user` })); }
+      else if (path === '/api/assets') res.end(JSON.stringify({ id: `${key}-asset`, status: 'created' }));
+      else if (path === '/api/albums' && req.method === 'GET') res.end(JSON.stringify(visibleAlbums));
       else if (path === '/api/albums') res.end(JSON.stringify({ id: `${key}-album` }));
       else if (path === `/api/albums/${key}-album/assets`) res.end(JSON.stringify([{ id: `${key}-asset`, success: true }]));
       else { res.statusCode = 403; res.end('wrong account album'); }
@@ -145,4 +148,46 @@ it('rewrites a retried captured reaction after the routed stored queue row has b
     state.dedup.markDone('111@g.us:R', '111@g.us', 'alice-asset', 'created', 1, 'alice');
     expect(reactor.updateOutgoing(retried).reactionMessage?.text).toBe('');
   } finally { reactor.stop(); }
+});
+
+
+it.each(['queued', 'synced'])('does not replay a previously %s live message into a new account after restart', async (stage) => {
+  let state = stores();
+  await ingress(state).ingest.ingest(sock, message('111@g.us', 'OLD'));
+  if (stage === 'synced') expect((await drain(state).tickAt(10_000)).uploaded).toBe(1);
+  state.db.close(); state = stores();
+  const changed = routing();
+  (changed.routes as Map<string, { target: string }>).set('111@g.us', { target: 'bob' });
+  const restarted = ingress(state, changed);
+  expect(await restarted.ingest.ingest(sock, message('111@g.us', 'OLD'))).toBe('skipped-dedup');
+  expect(restarted.extract).not.toHaveBeenCalled();
+  expect(await restarted.ingest.ingest(sock, message('111@g.us', 'NEW'))).toBe('queued');
+  await drain(state, changed).tickAt(20_000);
+  expect(seen.filter((r) => r.path === '/api/assets' && r.body.includes('OLD')).map((r) => r.key)).toEqual(['alice-key']);
+  expect(seen.filter((r) => r.path === '/api/assets' && r.body.includes('NEW')).map((r) => r.key)).toEqual(['bob-key']);
+});
+
+
+it.each(['v2', 'v4'])('files into the authenticated owner’s album when another owner shares the same name (%s)', async (version) => {
+  visibleAlbums = [
+    { id: 'bob-key-album', albumName: 'Family', ownerId: 'bob-key-user' },
+    { id: 'alice-key-album', albumName: 'Family', ...(version === 'v2' ? { ownerId: 'alice-key-user' }
+      : { albumUsers: [{ role: 'owner', user: { id: 'alice-key-user' } }] }) },
+  ];
+  const state = stores(); await ingress(state).ingest.ingest(sock, message('111@g.us', 'ALICE'));
+  expect((await drain(state).tickAt(10_000)).uploaded).toBe(1);
+  expect(seen.filter((r) => r.path.endsWith('/assets') && r.path !== '/api/assets').map((r) => [r.key, r.path]))
+    .toEqual([['alice-key', '/api/albums/alice-key-album/assets']]);
+});
+
+it('retains media and sends no album writes when the routed key lacks ownership permission', async () => {
+  denyIdentity = true;
+  const state = stores(); await ingress(state).ingest.ingest(sock, message('111@g.us', 'ALICE'));
+  const worker = drain(state);
+  expect((await worker.tickAt(10_000)).deferred).toBe(1);
+  expect(seen.some((r) => r.path.startsWith('/api/albums'))).toBe(false);
+  expect(state.outbox.depth()).toBe(1); expect(existsSync(state.outbox.allFilePaths()[0]!)).toBe(true);
+  denyIdentity = false;
+  expect((await worker.tickAt(20_000)).uploaded).toBe(1);
+  expect(state.outbox.depth()).toBe(0);
 });

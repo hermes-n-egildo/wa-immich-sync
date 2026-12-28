@@ -267,7 +267,9 @@ async function main(): Promise<void> {
     sendMessage: async (...args) => (await waitForSocket()).sendMessage(...args),
   });
   const requests = mediaRequests((jid) => whitelistJids.has(jid));
-  const zipRequests = mediaRequests((jid) => jid === config.backfillGroupJid);
+  const zipRequests = mediaRequests((jid) => routing
+    ? routing.routes.get(jid)?.backfill === true
+    : jid === config.backfillGroupJid);
   const backgroundTasks = new Set<Promise<void>>();
   function background(task: Promise<unknown>, label: string): Promise<void> {
     const handled = task.then(() => {}).catch((err) => {
