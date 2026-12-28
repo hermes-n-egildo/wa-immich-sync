@@ -259,7 +259,11 @@ key files. Same-owner key replacement creates a new private file inside this dir
 Retired key files are kept as private recovery material; revoke obsolete API keys in
 Immich when they are no longer needed.
 
-For Docker, the optional override sets the container listener and password mount:
+For Docker, first set `IMMICH_ROUTING_FILE` in the Compose `.env` (or exported
+shell environment). For an existing routed installation, keep its exact current
+container path and mount its dedicated private directory writable; do not select
+a new empty file. Only a first setup should choose `/app/data/admin/routing.json`.
+The override requires this explicit path and sets the container listener and password mount:
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.admin.yml up -d --build

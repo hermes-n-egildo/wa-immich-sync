@@ -185,7 +185,9 @@ async function main(): Promise<void> {
     },
   });
   const drainSettings = getDrainSettings();
+  const excludedTargets = [...(routing?.disabledTargets ?? [])];
   const drain = startDrain({
+    excludedTargets,
     getImmich,
     outbox,
     logger,
@@ -208,6 +210,7 @@ async function main(): Promise<void> {
   const healthMonitorSettings = getHealthMonitorSettings();
   const healthFile = getHealthFile();
   const healthMonitor = startHealthMonitor({
+    excludedTargets,
     outbox,
     alerter,
     heartbeatPath: healthFile,

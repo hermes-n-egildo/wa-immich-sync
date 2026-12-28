@@ -218,19 +218,14 @@ export class OutboxStore {
    * 0 or 4,000 photos are sitting queued. This surfaces the outbox side of
    * that picture from columns the table already has.
    */
-  snapshot(now: number = Date.now()): OutboxSnapshot {
-    const depth = this.depth();
+  snapshot(now: number = Date.now(), excludedTargets: readonly string[] = []): OutboxSnapshot {
+    const filter = excludedTargets.length ? `target_id NOT IN (${excludedTargets.map(() => '?').join(',')})` : '1';
+    const { depth, oldest, maxAttempts } = this.db.prepare(
+      `SELECT COUNT(*) AS depth, MIN(created_at) AS oldest, MAX(attempts) AS maxAttempts FROM outbox WHERE ${filter}`,
+    ).get(...excludedTargets) as { depth: number; oldest: number; maxAttempts: number | null };
     if (depth === 0) {
       return { depth: 0, oldestPendingAgeMs: null, maxAttempts: 0, lastError: null };
     }
-
-    const oldest = this.db
-      .prepare('SELECT created_at FROM outbox ORDER BY created_at ASC LIMIT 1')
-      .get() as { created_at: number };
-
-    const { m: maxAttempts } = this.db.prepare('SELECT MAX(attempts) AS m FROM outbox').get() as {
-      m: number | null;
-    };
 
     // There is no separate "last attempted at" column, so next_try_at is
     // used as the recency proxy: defer() always sets it to `now + backoff`
@@ -238,14 +233,14 @@ export class OutboxStore {
     // next_try_at is the one that failed most recently.
     const lastErrorRow = this.db
       .prepare(
-        `SELECT last_error FROM outbox WHERE last_error IS NOT NULL
+        `SELECT last_error FROM outbox WHERE last_error IS NOT NULL AND ${filter}
          ORDER BY next_try_at DESC LIMIT 1`,
       )
-      .get() as { last_error: string } | undefined;
+      .get(...excludedTargets) as { last_error: string } | undefined;
 
     return {
       depth,
-      oldestPendingAgeMs: Math.max(0, now - oldest.created_at),
+      oldestPendingAgeMs: Math.max(0, now - oldest),
       maxAttempts: maxAttempts ?? 0,
       lastError: lastErrorRow?.last_error ?? null,
     };

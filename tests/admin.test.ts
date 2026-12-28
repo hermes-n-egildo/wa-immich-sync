@@ -1,6 +1,7 @@
+import { spawnSync } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -159,4 +160,52 @@ it('keeps admin opt-in and validates private credentials, addresses and storage 
   expect(adminSettings()!.host).toBe('127.0.0.1');
   chmodSync(passwordFile, 0o644); expect(() => adminSettings()).toThrow(); chmodSync(passwordFile, 0o600);
   vi.stubEnv('IMMICH_ROUTING_FILE', join(dir, 'outbox', 'routing.json')); expect(() => adminSettings()).toThrow('overlap');
+});
+
+it('keeps malformed private configuration out of actual daemon startup logs', () => {
+  const marker = 'synthetic-private-config-never-log';
+  mkdirSync(join(dir, 'managed'), { mode: 0o700 });
+  const config = join(dir, 'managed', 'routing.json');
+  writeFileSync(config, '{"' + marker, { mode: 0o600 });
+  writeFileSync(join(dir, 'password'), 'synthetic-password-123', { mode: 0o600 });
+  const result = spawnSync(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
+    encoding: 'utf8', timeout: 10_000, env: { ...process.env,
+      ADMIN_PASSWORD_FILE: join(dir, 'password'), IMMICH_ROUTING_FILE: config,
+      OUTBOX_DIR: join(dir, 'outbox'), WA_AUTH_DIR: join(dir, 'auth'), DEDUP_DB: join(dir, 'db'), HEALTH_FILE: join(dir, 'health'),
+      IMMICH_URL: 'http://127.0.0.1:9', LOG_LEVEL: 'info' },
+  });
+  expect(result.status).toBe(1);
+  expect(result.stdout + result.stderr).toContain('Cannot read private routing settings');
+  expect(result.stdout + result.stderr).not.toContain(marker);
+});
+it('reports read-only storage separately from an actual competing writer through HTTP', async () => {
+  await add('Alice', 'alice-one');
+  chmodSync(dir, 0o500);
+  try {
+    const res = await change({ action: 'setEnabled', id: store.publicState().users[0]!.id, enabled: false });
+    expect(res.status).toBe(503); expect(await res.text()).toContain('storage is not writable');
+  } finally { chmodSync(dir, 0o700); }
+  writeFileSync(store.path + '.lock', '', { mode: 0o600 });
+  const res = await change({ action: 'setEnabled', id: store.publicState().users[0]!.id, enabled: false });
+  expect(res.status).toBe(409); expect(await res.text()).toContain('Another settings write');
+  rmSync(store.path + '.lock');
+  expect(store.publicState().users[0]!.enabled).toBe(true);
+});
+it('verifies imported owners before adding users, retaining the original identity and routes', async () => {
+  rmSync(store.path); store.initialize({ apiKey: 'alice-one', groups: ['111@g.us'] });
+  const before = readFileSync(store.path, 'utf8'); const files = readdirSync(dir);
+  expect((await change({ action: 'addUser', name: 'Duplicate Alice', apiKey: 'alice-two' })).status).toBe(400);
+  expect(readFileSync(store.path, 'utf8')).toBe(before); expect(readdirSync(dir)).toEqual(files);
+  await add('Bob', 'bob-one');
+  expect(store.read().document.targets.default!.ownerId).toBe('alice-owner');
+  expect(store.read().document.routes['111@g.us']!.target).toBe('default');
+});
+it('retains imported configuration when its owner cannot be verified and permits restore operations', async () => {
+  rmSync(store.path); store.initialize({ apiKey: 'bad', groups: ['111@g.us'] });
+  const before = readFileSync(store.path, 'utf8');
+  const res = await change({ action: 'addUser', name: 'Bob', apiKey: 'bob-one' });
+  expect(res.status).toBe(400); expect(await res.text()).toContain('existing user');
+  expect(readFileSync(store.path, 'utf8')).toBe(before);
+  expect((await change({ action: 'setEnabled', id: 'default', enabled: false })).status).toBe(200);
+  expect((await change({ action: 'setEnabled', id: 'default', enabled: true })).status).toBe(200);
 });

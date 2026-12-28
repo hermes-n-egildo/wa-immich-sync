@@ -34,6 +34,7 @@ export interface AccountRoute { target: string; album?: string; backfill?: boole
 export interface RoutingConfig {
   targets: ReadonlyMap<string, string | undefined>;
   unavailableTargets?: ReadonlyMap<string, string>;
+  disabledTargets?: ReadonlySet<string>;
   files: string[];
   routes: ReadonlyMap<string, AccountRoute>;
 }
@@ -97,7 +98,7 @@ export function loadRoutingConfig(): RoutingConfig | undefined {
         return [id, undefined] as const;
       }
     }));
-    return { targets: credentials, unavailableTargets, routes: new Map(routes), files: [resolve(path), ...targets.map(([, t]) => resolve(dirname(path), t.apiKeyFile))] };
+    return { targets: credentials, unavailableTargets, disabledTargets: new Set(targets.filter(([, t]) => t.disabled).map(([id]) => id)), routes: new Map(routes), files: [resolve(path), ...targets.map(([, t]) => resolve(dirname(path), t.apiKeyFile))] };
   } catch {
     throw new Error('Invalid IMMICH_ROUTING_FILE or account key file; check schema, exact group JIDs, references and private readable key files');
   }

@@ -10,6 +10,8 @@ type MonitorLogger = {
 
 export interface HealthMonitorDeps {
   outbox: Pick<OutboxStore, 'snapshot'>;
+  /** Intentionally paused accounts do not generate outage alerts. */
+  excludedTargets?: readonly string[];
   alerter: Pick<Alerter, 'raise'>;
   heartbeatPath: string;
   /** Epoch ms of the last WhatsApp activity, or null before the first connect. */
@@ -57,7 +59,7 @@ export function startHealthMonitor(deps: HealthMonitorDeps): HealthMonitor {
     }
 
     try {
-      const snapshot = deps.outbox.snapshot(at);
+      const snapshot = deps.outbox.snapshot(at, deps.excludedTargets);
 
       if (snapshot.depth >= deps.thresholds.outboxDepth) {
         // void + .catch, not await: raise() calls sock.sendMessage, which can

@@ -27,6 +27,8 @@ beforeEach(() => {
   vi.stubGlobal('fetch', vi.fn(async (path: string, options?: RequestInit) => {
     if (path === '/api/state') return new Response(JSON.stringify(state));
     const body = JSON.parse(options!.body as string); submitted.push(body);
+    if ((options!.headers as Record<string, string>)['If-Match'] !== state.revision) return new Response(JSON.stringify({ error: 'Settings changed. Reload before saving.' }), { status: 409 });
+    if (path === '/api/refresh-groups') return new Response(JSON.stringify({ refreshed: true }));
     if (rejectNext) { const error = rejectNext; rejectNext = undefined; return new Response(JSON.stringify({ error }), { status: 400 }); }
     if (body.action === 'addUser') state.users.push({ id: 'alice', name: body.name, enabled: true });
     if (body.action === 'setEnabled') state.users.find((u) => u.id === body.id)!.enabled = body.enabled;
@@ -89,4 +91,24 @@ it('resets hidden album validation after a named-album save and confirms owner r
   expect(submitted[0]!.confirmReassign).toBe(true); expect(confirm).toHaveBeenCalledOnce();
   expect(input('#route-form', 'album').required).toBe(false);
   expect((document.querySelector('#album-label') as HTMLElement).hidden).toBe(true);
+});
+
+it('retains the route draft revision through Refresh and other successful saves', async () => {
+  state.users = [{ id: 'alice', name: 'Alice', enabled: true }];
+  state.routes = [{ jid: '111@g.us', target: 'alice', album: 'Original', backfill: false }];
+  await boot(); click('.route .secondary'); input('#route-form', 'album').value = 'Draft';
+  state.routes[0]!.backfill = true; state.revision = 'concurrent-change';
+  click('#refresh');
+  await vi.waitFor(() => expect(document.querySelector('.route p')!.textContent).toContain('ZIP imports allowed'));
+  submit('#route-form');
+  await vi.waitFor(() => {
+    expect(submitted.filter((a) => a.action === 'saveRoute')).toHaveLength(1);
+    expect(document.querySelector<HTMLButtonElement>('.route .secondary')!.disabled).toBe(false);
+    expect(document.querySelector('#message')!.textContent).toBe('Settings changed. Reload before saving.');
+  });
+  expect(state.routes[0]!.backfill).toBe(true); expect(state.routes[0]!.album).toBe('Original');
+  click('.route .secondary'); input('#route-form', 'album').value = 'Fresh draft';
+  submit('#route-form');
+  await vi.waitFor(() => expect(state.routes[0]!.album).toBe('Fresh draft'));
+  expect(state.routes[0]!.backfill).toBe(true);
 });

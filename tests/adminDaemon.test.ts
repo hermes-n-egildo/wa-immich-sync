@@ -104,6 +104,7 @@ it('applies user changes through the real daemon, preserves removed-owner media 
       if (!original.get(signal)!.includes(listener)) process.off(signal, listener);
     }
     const before = uploadKeys.length;
+    const paused = db.prepare('SELECT attempts, next_try_at, last_error FROM outbox').get();
     daemon = await boot();
     expect((await state()).pendingRestart).toBe(false);
     mocks.download.mockClear(); await daemon.options.onMessage(daemon.sock, photo('111@g.us', 'REMOVED'));
@@ -113,6 +114,7 @@ it('applies user changes through the real daemon, preserves removed-owner media 
     expect(uploadKeys.slice(before)).toEqual(['bob-key']);
     expect(db.prepare('SELECT target_id FROM outbox').all()).toEqual([{ target_id: 'default' }]);
     expect(existsSync(originalRow.file_path)).toBe(true);
+    expect(db.prepare('SELECT attempts, next_try_at, last_error FROM outbox').get()).toEqual(paused);
     expect(mocks.startWaClient).toHaveBeenCalledTimes(2); // One per process, no admin pairing.
   } finally { db.close(); }
 });

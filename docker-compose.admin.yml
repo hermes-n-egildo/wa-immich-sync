@@ -6,7 +6,7 @@ services:
       ADMIN_HOST: 0.0.0.0
       ADMIN_PORT: 8787
       ADMIN_PASSWORD_FILE: /run/secrets/admin-password
-      IMMICH_ROUTING_FILE: /app/data/admin/routing.json
+      IMMICH_ROUTING_FILE: ${IMMICH_ROUTING_FILE:?Set IMMICH_ROUTING_FILE to the existing routing file, or a new private path for first setup}
     ports:
       - "127.0.0.1:8787:8787"
     volumes:

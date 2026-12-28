@@ -37,8 +37,12 @@ export class AdminStore {
   constructor(readonly path: string, private readonly immichUrl: string, private readonly fetchImpl: typeof fetch = fetch) {}
 
   read(): { document: RoutingDocument; revision: string } {
-    const text = readBounded(this.path, 1_048_576, true);
-    return { document: parseRoutingDocument(text), revision: createHash('sha256').update(text).digest('hex') };
+    try {
+      const text = readBounded(this.path, 1_048_576, true);
+      return { document: parseRoutingDocument(text), revision: createHash('sha256').update(text).digest('hex') };
+    } catch {
+      throw new Error('Cannot read private routing settings. Check the JSON schema and private file permissions.');
+    }
   }
 
   /** Bootstrap once; exact-JID legacy routes and original default key survive opt-in. */
@@ -119,8 +123,16 @@ export class AdminStore {
     const before = this.read();
     if (before.revision !== expectedRevision) throw new AdminError(409, 'Settings changed in another window. Reload before saving.');
     let ownerId: string | undefined;
+    const importedOwners = new Map<string, string>();
     if (action.action === 'addUser' || action.action === 'rotateKey') {
       ownerId = await this.owner(action.apiKey);
+      if (action.action === 'addUser') {
+        for (const [targetId, target] of Object.entries(before.document.targets)) {
+          if (target.ownerId) continue;
+          try { importedOwners.set(targetId, await this.owner(readBounded(resolve(dirname(this.path), target.apiKeyFile), 4096, true).trim())); }
+          catch { throw new AdminError(400, 'Cannot verify an existing user. Restore their original key and user.read permission before adding another user. Nothing was changed.'); }
+        }
+      }
       if (action.action === 'rotateKey') {
         const old = Object.hasOwn(before.document.targets, action.id) ? before.document.targets[action.id] : undefined;
         if (!old) throw new AdminError(404, 'User not found.');
@@ -136,13 +148,17 @@ export class AdminStore {
     // Cross-process lock plus optimistic version check after remote validation.
     let lock: number;
     try { lock = openSync(`${this.path}.lock`, 'wx', 0o600); }
-    catch { throw new AdminError(409, 'Another settings write is in progress. Retry shortly.'); }
+    catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') throw new AdminError(409, 'Another settings write is in progress. Retry shortly.');
+      throw new AdminError(503, 'Settings storage is not writable. Check the routing directory permissions and read-only mounts, then retry.');
+    }
     let createdKey: string | undefined;
     let published = false;
     try {
       const current = this.read();
       if (current.revision !== expectedRevision) throw new AdminError(409, 'Settings changed in another window. Reload before saving.');
       const doc = current.document;
+      for (const [targetId, verifiedOwner] of importedOwners) doc.targets[targetId]!.ownerId = verifiedOwner;
       if (action.action === 'addUser') {
         if (Object.values(doc.targets).some((t) => t.ownerId === ownerId)) throw new AdminError(400, 'This Immich owner already has a user. Restore or use the existing entry.');
         const userId = `u-${randomUUID()}`;

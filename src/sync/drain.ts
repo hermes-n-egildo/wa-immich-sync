@@ -18,6 +18,8 @@ export interface DrainDeps {
   outbox: Pick<OutboxStore, 'due' | 'markSyncedAndRemove' | 'defer' | 'remove'>;
   logger: DrainLogger;
   batchSize: number;
+  /** Intentionally paused accounts retain rows without attempts or backoff. */
+  excludedTargets?: readonly string[];
   baseBackoffMs: number;
   maxBackoffMs: number;
   /** Loop period. Only used when autoStart is not false. */
@@ -275,7 +277,7 @@ export function startDrain(deps: DrainDeps) {
       }
     };
     const groups = new Map<string, OutboxRow[]>();
-    for (const row of deps.outbox.due(at, deps.batchSize, [...activeTargets.keys()])) {
+    for (const row of deps.outbox.due(at, deps.batchSize, [...activeTargets.keys(), ...(deps.excludedTargets ?? [])])) {
       const target = row.targetId ?? 'default';
       if (activeTargets.has(target)) continue;
       const rows = groups.get(target) ?? [];

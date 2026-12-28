@@ -1,23 +1,23 @@
 'use strict';
 const $ = (selector) => document.querySelector(selector);
-let state; let keyUser; let busy = false;
+let state; let keyUser; let keyRevision; let routeRevision; let busy = false;
 const message = (text, error = false) => { const el = $('#message'); el.textContent = text; el.className = error ? 'error' : ''; el.hidden = false; };
 function el(tag, text, className) { const e = document.createElement(tag); if (text) e.textContent = text; if (className) e.className = className; return e; }
 function option(label, value) { const e = el('option', label); e.value = value; return e; }
 function button(text, fn, className = 'secondary') { const b = el('button', text, className); b.type = 'button'; b.addEventListener('click', fn); return b; }
 const userName = (id) => state.users.find((u) => u.id === id)?.name ?? id;
 const groupName = (jid) => state.groups.find((g) => g.jid === jid)?.name || jid;
-async function request(path, action) {
-  const response = await fetch(path, action ? { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Admin-Action': '1', 'If-Match': state.revision }, body: JSON.stringify(action) } : {});
+async function request(path, action, revision = state?.revision) {
+  const response = await fetch(path, action ? { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Admin-Action': '1', 'If-Match': revision }, body: JSON.stringify(action) } : {});
   const data = await response.json();
   if (!response.ok) throw new Error(data.error || 'The request failed.');
   return data;
 }
 async function refresh() { state = await request('/api/state'); render(); }
-async function save(action, success) {
+async function save(action, success, revision = state.revision) {
   if (busy) return false;
   busy = true; document.querySelectorAll('button').forEach((b) => { b.disabled = true; });
-  try { await request('/api/change', action); await refresh(); message(success); return true; }
+  try { await request('/api/change', action, revision); await refresh(); message(success); return true; }
   catch (error) { message(error.message, true); return false; }
   finally { busy = false; document.querySelectorAll('button').forEach((b) => { b.disabled = false; }); }
 }
@@ -33,7 +33,7 @@ function render() {
     card.append(heading, el('p', u.enabled ? `${count} group${count === 1 ? '' : 's'} connected` : 'Uploads and new captures paused. Queued photos kept.'));
     const actions = el('div', '', 'actions');
     actions.append(button('Replace key', () => {
-      keyUser = u.id; $('#key-user').textContent = u.name; $('#key-error').hidden = true; $('#rotate-key').reset(); $('#key-dialog').showModal();
+      keyUser = u.id; keyRevision = state.revision; $('#key-user').textContent = u.name; $('#key-error').hidden = true; $('#rotate-key').reset(); $('#key-dialog').showModal();
     }));
     actions.append(button(u.enabled ? 'Remove user' : 'Restore user', async () => {
       if (u.enabled && !confirm(`Remove ${u.name}? Uploads and captures from their groups pause after you apply. Queued photos and their original destination are kept.`)) return;
@@ -54,6 +54,7 @@ function render() {
     row.append(el('strong', groupName(r.jid)), el('p', `${userName(r.target)}${target?.enabled ? '' : ' (removed)'} · ${r.album === '' ? 'No album' : r.album ?? 'Bridge album setting'}${r.backfill ? ' · ZIP imports allowed' : ''}`));
     const actions = el('div', '', 'actions');
     actions.append(button('Edit', () => {
+      routeRevision = state.revision;
       const f = $('#route-form'); f.elements.jid.value = r.jid; f.elements.target.value = r.target;
       f.elements.albumMode.value = r.album === undefined ? 'default' : r.album === '' ? 'none' : 'named';
       f.elements.album.value = r.album ?? ''; f.elements.backfill.checked = !!r.backfill;
@@ -84,6 +85,7 @@ $('#add-user').addEventListener('submit', async (event) => {
   form.elements.apiKey.value = '';
   if (await save(action, 'User added. Connect a group, then apply your changes.')) { form.reset(); $('#add-panel').hidden = true; }
 });
+for (const event of ['input', 'change']) $('#route-form').addEventListener(event, () => { routeRevision ??= state.revision; });
 $('#route-form select[name="albumMode"]').addEventListener('change', (e) => { $('#album-label').hidden = e.target.value !== 'named'; $('#route-form input[name="album"]').required = e.target.value === 'named'; });
 $('#route-form').addEventListener('submit', async (event) => {
   event.preventDefault(); const f = event.currentTarget.elements;
@@ -92,13 +94,13 @@ $('#route-form').addEventListener('submit', async (event) => {
   if (reassign && !confirm(`Send NEW photos from ${groupName(jid)} to ${userName(f.target.value)}? Previously captured photos stay with ${userName(previous.target)}.`)) return;
   const action = { action: 'saveRoute', jid, target: f.target.value, backfill: f.backfill.checked, confirmReassign: !!reassign };
   if (f.albumMode.value !== 'default') action.album = f.albumMode.value === 'none' ? '' : f.album.value.trim();
-  if (await save(action, 'Group saved. Apply changes to start using this destination.')) { event.target.reset(); f.album.required = false; $('#album-label').hidden = true; }
+  if (await save(action, 'Group saved. Apply changes to start using this destination.', routeRevision ?? state.revision)) { routeRevision = undefined; event.target.reset(); f.album.required = false; $('#album-label').hidden = true; }
 });
 $('#cancel-key').addEventListener('click', () => { $('#rotate-key').reset(); $('#key-dialog').close(); });
 $('#key-dialog').addEventListener('close', () => $('#rotate-key').reset());
 $('#rotate-key').addEventListener('submit', async (event) => {
   event.preventDefault(); const input = event.currentTarget.elements.apiKey; const apiKey = input.value; input.value = '';
-  if (await save({ action: 'rotateKey', id: keyUser, apiKey }, 'Key replaced for the same owner. Apply changes to use it.')) $('#key-dialog').close();
+  if (await save({ action: 'rotateKey', id: keyUser, apiKey }, 'Key replaced for the same owner. Apply changes to use it.', keyRevision)) $('#key-dialog').close();
   else { $('#key-error').textContent = $('#message').textContent; $('#key-error').hidden = false; input.focus(); }
 });
 $('#apply').addEventListener('click', async () => {
