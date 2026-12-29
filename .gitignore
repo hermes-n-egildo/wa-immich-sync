@@ -30,3 +30,6 @@ CLAUDE.md
 # Local account routing and API key files
 routing.json
 secrets/
+
+# Keys generated beside a custom admin routing file
+key-*

@@ -52,7 +52,9 @@ const appConfigSchema = z.object({
 /** Load and validate sync settings from environment variables (see .env.example). */
 export function loadConfig(routedGroups?: string[]): AppConfig {
   ensureDotenv();
-  return appConfigSchema.parse({
+  const schema = routedGroups === undefined ? appConfigSchema
+    : appConfigSchema.extend({ whitelist: z.array(z.string().min(1)) });
+  return schema.parse({
     whitelist: routedGroups ?? splitList(process.env.WHITELIST_GROUPS),
     mediaTypes: splitList(process.env.MEDIA_TYPES || 'image,video'),
     backfill: parseBool(process.env.BACKFILL, true),

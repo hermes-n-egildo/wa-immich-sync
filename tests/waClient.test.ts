@@ -293,3 +293,27 @@ describe('startWaClient onFrame', () => {
     expect(() => sockAt(0).ws.emit('message')).not.toThrow();
   });
 });
+
+it('tracks complete accepted batches and stops reconnects on supervised restart without logging out', async () => {
+  vi.useFakeTimers();
+  const controller = new AbortController(); let finish!: () => void;
+  let finishDeferred!: () => void;
+  const beforeDisconnect = vi.fn(() => new Promise<void>((resolve) => { finishDeferred = resolve; }));
+  const onMessage = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
+  const tasks: Promise<void>[] = [];
+  const socket = await startWaClient({ authDir: '/unused', syncFullHistory: false, logger, onMessage,
+    signal: controller.signal, beforeDisconnect, onDelivery: (task) => { tasks.push(task); } });
+  const deliver = vi.mocked(socket.ev.process).mock.calls[0]![0];
+  deliver({ 'messages.upsert': { messages: [{ key: { id: 'first' } }, { key: { id: 'second' } }], type: 'notify' } });
+  expect(tasks).toHaveLength(1); expect(onMessage).toHaveBeenCalledTimes(1);
+  controller.abort(); expect(socket.ev.flush).toHaveBeenCalledOnce(); expect(socket.end).not.toHaveBeenCalled();
+  finish(); await Promise.resolve(); await Promise.resolve();
+  expect(onMessage).toHaveBeenCalledTimes(2);
+  finish(); await tasks[0];
+  await vi.advanceTimersByTimeAsync(0);
+  expect(beforeDisconnect).toHaveBeenCalledOnce(); expect(socket.end).not.toHaveBeenCalled();
+  finishDeferred(); await vi.advanceTimersByTimeAsync(0);
+  expect(socket.end).toHaveBeenCalledOnce();
+  close(sockAt(0), 500); await vi.advanceTimersByTimeAsync(400_000);
+  expect(sockFactory).toHaveBeenCalledOnce();
+});

@@ -1,5 +1,9 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { startDrain } from '../src/sync/drain.ts';
+import { openDb } from '../src/sync/db.ts';
+import { DedupStore } from '../src/sync/dedupStore.ts';
+import { OutboxStore } from '../src/sync/outboxStore.ts';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readHeartbeat } from '../src/health/heartbeat.ts';
@@ -182,4 +186,27 @@ describe('startHealthMonitor', () => {
     expect(beatAtThreshold).not.toBeNull();
     expect(beatAtThreshold?.wa).toBe(500);
   });
+});
+
+it('retains paused work without attempts or outage alerts, but reports a resumed failure', async () => {
+  const db = openDb(':memory:'); new DedupStore(db); const outbox = new OutboxStore(db);
+  outbox.enqueue({ targetId: 'paused', messageId: 'old', groupJid: '111@g.us', albumName: '', filePath: join(tmp(), 'photo'),
+    fileName: 'photo.jpg', mimeType: 'image/jpeg', createdAt: 1, capturedAt: 1 });
+  const raise = vi.fn(async () => 'sent' as const); const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+  const opts = { outbox, getImmich: () => { throw new Error('unavailable'); }, logger, batchSize: 1,
+    baseBackoffMs: 1000, maxBackoffMs: 1000, now: () => 10_000_000, autoStart: false };
+  const drain = startDrain({ ...opts, excludedTargets: ['paused'] });
+  const monitorOpts = { outbox, alerter: { raise }, heartbeatPath: join(tmp(), 'health.json'), waActivity: () => 10_000_000,
+    thresholds: { outboxDepth: 1, outboxAgeMs: 1 }, intervalMs: 60_000, logger, now: opts.now, autoStart: false };
+  const monitor = startHealthMonitor({ ...monitorOpts, excludedTargets: ['paused'] });
+  try {
+    expect(await drain.tick()).toEqual({ uploaded: 0, deferred: 0, dropped: 0 });
+    await monitor.tick(); expect(raise).not.toHaveBeenCalled();
+    expect(outbox.depth()).toBe(1); expect(outbox.snapshot().depth).toBe(1); expect(outbox.due(10_000_000, 1)[0]!.attempts).toBe(0);
+    const resumed = startDrain(opts);
+    try { expect((await resumed.tick()).deferred).toBe(1); } finally { await resumed.stop(); }
+    const activeMonitor = startHealthMonitor(monitorOpts);
+    try { await activeMonitor.tick(); expect(raise).toHaveBeenCalledTimes(2); } finally { activeMonitor.stop(); }
+    expect(outbox.depth()).toBe(1); expect(outbox.snapshot().maxAttempts).toBe(1);
+  } finally { await drain.stop(); monitor.stop(); db.close(); }
 });
