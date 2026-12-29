@@ -110,7 +110,7 @@ $('#apply').addEventListener('click', async () => {
     await request('/api/apply', {}); message('Restarting. This page will reconnect automatically.');
     let remaining = 45;
     const reconnect = async () => {
-      try { await refresh(); if (!state.pendingRestart && !state.restarting) { busy = false; $('#apply').disabled = false; message('Changes applied. The bridge has restarted.'); return; } } catch { /* Wait for the supervised process to return. */ }
+      try { await refresh(); if (state.restartError) { busy = false; $('#apply').disabled = false; message(state.restartError, true); return; } if (!state.pendingRestart && !state.restarting) { busy = false; $('#apply').disabled = false; message('Changes applied. The bridge has restarted.'); return; } } catch { /* Wait for the supervised process to return. */ }
       if (--remaining > 0) setTimeout(reconnect, 2000);
       else { busy = false; $('#apply').disabled = false; message('The bridge has not returned yet. Check its container or process supervisor, then refresh this page.', true); }
     };

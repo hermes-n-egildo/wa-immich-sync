@@ -130,7 +130,10 @@ export class AdminStore {
         for (const [targetId, target] of Object.entries(before.document.targets)) {
           if (target.ownerId) continue;
           try { importedOwners.set(targetId, await this.owner(readBounded(resolve(dirname(this.path), target.apiKeyFile), 4096, true).trim())); }
-          catch { throw new AdminError(400, 'Cannot verify an existing user. Restore their original key and user.read permission before adding another user. Nothing was changed.'); }
+          catch {
+            if (target.disabled) continue; // Its identity/queue stay paused until verified on restore.
+            throw new AdminError(400, 'Cannot verify an existing user. Fix their original key/user.read permission, or remove them before adding another user. Nothing was changed.');
+          }
         }
       }
       if (action.action === 'rotateKey') {
@@ -142,6 +145,18 @@ export class AdminStore {
           catch { throw new AdminError(400, 'The original key must be verifiable before its first rotation. Restore that key or add a separate user.'); }
         }
         if (ownerId !== originalOwner) throw new AdminError(400, 'That key belongs to a different Immich owner. Add a separate user instead.');
+      }
+    }
+
+    if (action.action === 'setEnabled' && action.enabled) {
+      const old = Object.hasOwn(before.document.targets, action.id) ? before.document.targets[action.id] : undefined;
+      if (old && !old.ownerId) {
+        try { importedOwners.set(action.id, await this.owner(readBounded(resolve(dirname(this.path), old.apiKeyFile), 4096, true).trim())); }
+        catch { throw new AdminError(400, 'Cannot restore this imported user until its original key and user.read permission can be verified. Other users can continue.'); }
+      }
+      const restoredOwner = old?.ownerId ?? importedOwners.get(action.id);
+      if (restoredOwner && Object.entries(before.document.targets).some(([id, t]) => id !== action.id && !t.disabled && t.ownerId === restoredOwner)) {
+        throw new AdminError(400, 'This owner already has an active user. Remove that entry before restoring the original user.');
       }
     }
 

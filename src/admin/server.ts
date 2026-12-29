@@ -51,7 +51,8 @@ export async function startAdminServer(opts: {
   groups: () => { connected: boolean; groups: { jid: string; name: string }[] };
   refreshGroups?: () => Promise<void>;
   activeRevision?: string;
-  restart: () => void;
+  beforeApply?: () => void;
+  restart: () => void | Promise<void>;
 }): Promise<Server> {
   const { settings, store } = opts;
   const activeRevision = opts.activeRevision ?? store.read().revision;
@@ -59,6 +60,7 @@ export async function startAdminServer(opts: {
   const credential = digest(`admin:${settings.password}`);
   let attempts = 0; let resetAt = Date.now() + 60_000;
   let restarting = false;
+  let restartError: string | undefined;
   let pendingWrites = 0;
   const assets = new Map([
     ['/', ['text/html; charset=utf-8', readFileSync(new URL('./ui.html', import.meta.url))]],
@@ -96,7 +98,7 @@ export async function startAdminServer(opts: {
       }
       if (req.method === 'GET' && req.url === '/api/state') {
         const state = store.publicState();
-        json(200, { ...state, ...opts.groups(), pendingRestart: state.revision !== activeRevision, restarting }); return;
+        json(200, { ...state, ...opts.groups(), pendingRestart: state.revision !== activeRevision, restarting, restartError }); return;
       }
       if (req.method !== 'POST' || !['/api/change', '/api/apply', '/api/refresh-groups'].includes(req.url ?? '')) {
         json(404, { error: 'Not found.' }); return;
@@ -128,8 +130,15 @@ export async function startAdminServer(opts: {
       } else {
         if (pendingWrites) throw new AdminError(409, 'A key check or settings save is in progress. Apply after it finishes.');
         if (store.read().revision !== revision) throw new AdminError(409, 'Settings changed. Reload before applying.');
+        opts.beforeApply?.();
+        restartError = undefined;
         restarting = true;
-        res.once('finish', () => { const timer = setTimeout(opts.restart, 150); timer.unref(); });
+        res.once('finish', () => { const timer = setTimeout(() => {
+          void Promise.resolve().then(opts.restart).catch((err) => {
+            restarting = false;
+            restartError = err instanceof AdminError ? err.message : 'Restart could not start. Check the supervisor and retry Apply.';
+          });
+        }, 150); timer.unref(); });
         json(200, { restarting: true });
       }
     } catch (err) {

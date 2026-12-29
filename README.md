@@ -266,8 +266,18 @@ a new empty file. Only a first setup should choose `/app/data/admin/routing.json
 The override requires this explicit path and sets the container listener and password mount:
 
 ```bash
+# First setup without an existing override:
 docker compose -f docker-compose.yml -f docker-compose.admin.yml up -d --build
+# Existing installations: keep EVERY current Compose file, then append admin:
+docker compose -f docker-compose.yml -f docker-compose.override.yml -f docker-compose.admin.yml up -d --build
 ```
+
+Explicit `-f` options disable automatic override discovery. Preserve the complete
+existing file chain (including custom auth/data/key mounts, networks and env files)
+and inspect `docker compose ... config` before starting. Omit the override filename
+above only if that installation does not use it. Keep custom credential directories
+outside the build context, or exclude the entire directory in `.dockerignore` and
+`.gitignore`; generated `key-*` files are excluded as an additional guard.
 
 It publishes **only `127.0.0.1:8787` on the Docker host**. Open `http://localhost:8787`
 on that host, or use an SSH tunnel from your computer. Sign in as **admin** with the
@@ -286,10 +296,18 @@ routing file first and confirm its group destination and album; setup refuses to
 turn a ZIP-only group into a live-photo route. A new installation can clear both legacy variables and
 start with an empty user list. Existing routing files are retained. To rotate an imported
 key whose owner has not yet been recorded, the old key must still verify with `user.read`;
-rotate before revoking it. A replacement from another owner is refused.
+rotate before revoking it. If an imported key is already unusable, remove that user
+to pause its reserved routes/queue before adding unrelated owners. Restoring that
+import still requires verification of the original key; repair its permissions
+or use the private routing recovery procedure to record a verified original
+owner identity. Never assign it a different owner. A replacement from another
+owner is refused.
 
 Changes are saved but **do not affect the running daemon until Apply and restart**.
-The button gracefully exits the daemon. Docker's `restart: always` brings it back; a bare
+Apply refuses while photos/imports are being captured; retry after they finish.
+It also checks again just before restarting, so a newly arriving photo cancels
+the scheduled restart with an actionable message. Accepted buffered delivery
+batches finish before the database closes. The button gracefully exits the daemon. Docker's `restart: always` brings it back; a bare
 `npm start` requires you to start it again or use a process supervisor. The page reconnects
 and confirms the new process has loaded its revision. Empty configurations and removing
 all users are supported. Keep exactly one daemon/admin writer per data directory.

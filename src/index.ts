@@ -305,13 +305,17 @@ async function main(): Promise<void> {
   const zipRequests = mediaRequests((jid) => routing
     ? routing.routes.get(jid)?.backfill === true
     : jid === config.backfillGroupJid);
-  const backgroundTasks = new Set<Promise<void>>();
+  const backgroundTasks = new Set<Promise<unknown>>();
+  function track<T>(task: Promise<T>): Promise<T> {
+    backgroundTasks.add(task);
+    void task.then(() => backgroundTasks.delete(task), () => backgroundTasks.delete(task));
+    return task;
+  }
   function background(task: Promise<unknown>, label: string): Promise<void> {
     const handled = task.then(() => {}).catch((err) => {
       logger.warn({ err: (err as Error).message }, label);
     }).finally(() => backgroundTasks.delete(handled));
-    backgroundTasks.add(handled);
-    return handled;
+    return track(handled);
   }
   let zipImportTail: Promise<void> = Promise.resolve();
   function serializeZipImport<T>(work: () => Promise<T>): Promise<T> {
@@ -319,12 +323,12 @@ async function main(): Promise<void> {
     zipImportTail = task.then(() => {}, () => {});
     return task;
   }
-  const captureMedia = async (m: WAMessage) => {
+  const captureMedia = (m: WAMessage) => track((async () => {
     noteAnchor(m);
     const outcome = await ingest.ingest(requests, m);
     if (outcome === 'queued') logger.info({ jid: m.key?.remoteJid }, 'live queued');
     return outcome;
-  };
+  })());
   // Retain unknown-group messages without holding ready messages behind them.
   // Keep each delivery's deferred captures sequential without coupling separate
   // upserts or history events when the first lookup releases them together.
@@ -407,7 +411,10 @@ async function main(): Promise<void> {
     logger.info({ groups: whitelistJids.size }, 'backfill: pump started');
   }
 
+  const waShutdown = new AbortController();
   await startWaClient({
+    signal: waShutdown.signal,
+    onDelivery: (task) => { track(task); },
     authDir: getWaAuthDir(),
     syncFullHistory: config.backfill,
     logger,
@@ -550,7 +557,8 @@ async function main(): Promise<void> {
   // still shuts down gracefully; only the second forces an immediate exit.
   let shutdownSignals = 0;
   let adminServer: Awaited<ReturnType<typeof startAdminServer>> | undefined;
-  const shutdown = async (): Promise<void> => {
+  const shutdown = async (adminApply = false): Promise<void> => {
+    if (adminApply && backgroundTasks.size) throw new AdminError(409, 'Photos or imports are still being captured. Retry Apply after they finish.');
     shutdownSignals += 1;
     if (shutdownSignals > 1) {
       logger.warn('second shutdown signal received — exiting immediately');
@@ -558,6 +566,16 @@ async function main(): Promise<void> {
       return;
     }
     logger.info('shutting down');
+    backfill?.stop();
+    terminalConnection.abort(new Error('daemon stopping'));
+    if (!backfillAlbumKnown) {
+      backfillAlbumKnown = true;
+      resolveFirstBackfillAlbum(backfillDefaultAlbum);
+    }
+    waShutdown.abort(); // Flush accepted batches and prevent further reconnects.
+    // UI restarts must finish accepted captures before closing their database.
+    // Signal shutdowns retain their bounded escape hatch below.
+    if (adminApply) while (backgroundTasks.size) await Promise.allSettled([...backgroundTasks]);
     adminServer?.close();
     adminServer?.closeIdleConnections();
     healthMonitor.stop();
@@ -582,6 +600,8 @@ async function main(): Promise<void> {
         finish();
       });
     });
+
+    if (adminApply) while (backgroundTasks.size) await Promise.allSettled([...backgroundTasks]);
 
     // Must not let a throwing close() skip process.exit(0): an uncaught
     // rejection here would escape `void shutdown()` and, on Node 22, turn a
@@ -618,7 +638,10 @@ async function main(): Promise<void> {
         } catch { throw new AdminError(503, 'Could not refresh WhatsApp groups. Try again when the connection is ready.'); }
         finally { clearTimeout(timer); }
       },
-      restart: () => void shutdown(),
+      beforeApply: () => {
+        if (backgroundTasks.size) throw new AdminError(409, 'Photos or imports are still being captured. Retry Apply after they finish.');
+      },
+      restart: () => shutdown(true),
     });
     logger.info({ host: admin.host, port: admin.port }, 'admin UI listening');
   }

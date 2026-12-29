@@ -34,6 +34,10 @@ const RECONNECT_JITTER = 0.3;
 
 export interface WaClientOptions {
   authDir: string;
+  /** Stop incoming traffic/reconnects for a supervised restart, without logging out. */
+  signal?: AbortSignal;
+  /** Tracks each complete accepted delivery, including later messages in its batch. */
+  onDelivery?: (task: Promise<void>) => void;
   /** Request WhatsApp history sync on link (enables best-effort backfill). */
   syncFullHistory: boolean;
   logger: Logger;
@@ -94,6 +98,7 @@ export interface WaClientOptions {
  * linked device. Auth state is persisted under `authDir`.
  */
 export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
+  opts.signal?.throwIfAborted();
   // Reset by a successful 'open' so a healthy link always reconnects promptly.
   let reconnectAttempt = opts.reconnectAttempt ?? 0;
 
@@ -110,11 +115,13 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
 
   // WhatsApp keeps new messages while disconnected. The attempts add up even if the
   // connection had opened, so that lasting trouble cannot become a storm.
+  opts.signal?.throwIfAborted();
   const { state, saveCreds } = await openLogin(opts.authDir, opts.logger, () => {
     reconnectAttempt = opts.reconnectAttempt ?? 0;
     queueMicrotask(() => void sock.end(new Error('login data unusable')));
     opts.onLoginFailure?.();
   });
+  opts.signal?.throwIfAborted();
   const sock = makeWASocket({
     version,
     auth: state,
@@ -199,6 +206,7 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
       watchdog.stop();
       clearTimeout(quietTimer);
       quietTimer = undefined;
+      opts.signal?.removeEventListener('abort', stop);
       // While catching up after being offline, Baileys holds messages back that
       // it has already confirmed to WhatsApp, and drops them after this event.
       // They would not be sent again.
@@ -218,6 +226,7 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
         );
         return;
       }
+      if (opts.signal?.aborted) return;
       // Transient disconnect: recreate the socket (listeners re-register).
       scheduleReconnect(opts, reconnectAttempt, statusCode);
     }
@@ -247,8 +256,8 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
     }
   };
   const deliver = (events: Partial<BaileysEventMap>): void => {
-    if (events['messages.upsert']) void onUpsert(events['messages.upsert']);
-    if (events['messaging-history.set']) void onHistory(events['messaging-history.set']);
+    if (events['messages.upsert']) { const task = onUpsert(events['messages.upsert']); opts.onDelivery?.(task); }
+    if (events['messaging-history.set']) { const task = onHistory(events['messaging-history.set']); opts.onDelivery?.(task); }
   };
   sock.ev.process(deliver);
   // Baileys removes all listeners when a connection ends, but can still be handing
@@ -258,6 +267,14 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
     destroy();
     sock.ev.process(deliver);
   };
+
+  function stop(): void {
+    watchdog.stop(); clearTimeout(quietTimer);
+    sock.ev.flush();
+    sock.end(new Error('supervised restart'));
+  }
+  if (opts.signal?.aborted) stop();
+  else opts.signal?.addEventListener('abort', stop, { once: true });
 
   return sock;
 }
@@ -270,6 +287,7 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
  * the health check reports the missing link.
  */
 function scheduleReconnect(opts: WaClientOptions, failures: number, statusCode?: number): void {
+  if (opts.signal?.aborted) return;
   const attempt = failures + 1;
   const delayMs = backoffDelayMs(failures, {
     baseMs: RECONNECT_BASE_MS,
@@ -286,6 +304,7 @@ function scheduleReconnect(opts: WaClientOptions, failures: number, statusCode?:
     opts.logger.warn({ err: err instanceof Error ? err.message : String(err) }, 'onReconnectScheduled threw');
   }
   setTimeout(() => {
+    if (opts.signal?.aborted) return;
     startWaClient({ ...opts, reconnectAttempt: attempt }).catch((err) => {
       opts.logger.error(err, 'reconnect failed');
       scheduleReconnect(opts, attempt);

@@ -200,12 +200,16 @@ it('verifies imported owners before adding users, retaining the original identit
   expect(store.read().document.targets.default!.ownerId).toBe('alice-owner');
   expect(store.read().document.routes['111@g.us']!.target).toBe('default');
 });
-it('retains imported configuration when its owner cannot be verified and permits restore operations', async () => {
+it('isolates an unverifiable removed import while allowing unrelated users and safe recovery', async () => {
   rmSync(store.path); store.initialize({ apiKey: 'bad', groups: ['111@g.us'] });
   const before = readFileSync(store.path, 'utf8');
   const res = await change({ action: 'addUser', name: 'Bob', apiKey: 'bob-one' });
   expect(res.status).toBe(400); expect(await res.text()).toContain('existing user');
   expect(readFileSync(store.path, 'utf8')).toBe(before);
   expect((await change({ action: 'setEnabled', id: 'default', enabled: false })).status).toBe(200);
-  expect((await change({ action: 'setEnabled', id: 'default', enabled: true })).status).toBe(200);
+  await add('Bob', 'bob-one');
+  const restore = await change({ action: 'setEnabled', id: 'default', enabled: true });
+  expect(restore.status).toBe(400); expect(await restore.text()).toContain('Cannot restore');
+  expect(store.read().document.targets.default!.disabled).toBe(true);
+  expect(store.read().document.routes['111@g.us']!.target).toBe('default');
 });

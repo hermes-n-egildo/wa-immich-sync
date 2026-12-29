@@ -126,3 +126,65 @@ it('starts an empty installation for first-user setup without a legacy key or wh
   expect(result.users).toEqual([]); expect(result.routes).toEqual([]); expect(result.groups).toHaveLength(2);
   expect(mocks.download).not.toHaveBeenCalled(); expect(uploadKeys).toEqual([]);
 });
+
+it.each(['success', 'failure'])('refuses Apply during an accepted photo download (%s), then permits a safe restart', async (outcome) => {
+  const daemon = await boot();
+  const { MediaReuploadTimeoutError } = await import('../src/wa/downloadMedia.ts');
+  let finish!: () => void;
+  mocks.download.mockImplementationOnce(() => new Promise((resolve, reject) => {
+    finish = () => outcome === 'success' ? resolve(Buffer.from('accepted photo')) : reject(new MediaReuploadTimeoutError('synthetic download failure'));
+  }));
+  const captured = daemon.options.onMessage(daemon.sock, photo('111@g.us', 'IN_FLIGHT'));
+  try {
+    await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+    const s = await state();
+    const res = await fetch(url + '/api/apply', { method: 'POST', headers: { Authorization: auth, 'Content-Type': 'application/json', 'X-Admin-Action': '1', 'If-Match': s.revision }, body: '{}' });
+    expect(res.status).toBe(409); expect(await res.text()).toContain('still being captured');
+    expect(exits).not.toHaveBeenCalled(); expect((await state()).restarting).toBe(false);
+    finish(); await captured;
+    await post('/api/apply', {});
+    await vi.waitFor(() => expect(exits).toHaveBeenCalledWith(0));
+    const db = new Database(join(dir, 'synced.db'), { readonly: true });
+    try {
+      expect(db.prepare('SELECT COUNT(*) n FROM outbox WHERE message_id = ?').get('111@g.us:IN_FLIGHT')).toEqual({ n: outcome === 'success' ? 1 : 0 });
+    } finally { db.close(); }
+  } finally { finish?.(); await captured; }
+});
+it('cancels a scheduled Apply if a photo starts in its response-to-restart window', async () => {
+  const daemon = await boot();
+  await post('/api/apply', {});
+  let finish!: () => void;
+  mocks.download.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve(Buffer.from('late photo')); }));
+  const captured = daemon.options.onMessage(daemon.sock, photo('111@g.us', 'LATE'));
+  try {
+    await vi.waitFor(async () => expect((await state()).restartError).toContain('still being captured'));
+    expect(exits).not.toHaveBeenCalled(); expect((await state()).restarting).toBe(false);
+    finish(); await captured;
+    await post('/api/apply', {});
+    await vi.waitFor(() => expect(exits).toHaveBeenCalledWith(0));
+  } finally { finish?.(); await captured; }
+});
+
+it('finishes every photo in a buffered batch flushed by Apply before closing its database', async () => {
+  const daemon = await boot();
+  const releases: (() => void)[] = [];
+  mocks.download.mockImplementation(() => new Promise((resolve) => { releases.push(() => resolve(Buffer.from('buffered photo'))); }));
+  daemon.options.signal.addEventListener('abort', () => {
+    const task = (async () => {
+      await daemon.options.onMessage(daemon.sock, photo('111@g.us', 'BUFFERED_ONE'));
+      await daemon.options.onMessage(daemon.sock, photo('111@g.us', 'BUFFERED_TWO'));
+    })();
+    daemon.options.onDelivery(task);
+  }, { once: true });
+  await post('/api/apply', {});
+  try {
+    await vi.waitFor(() => expect(releases).toHaveLength(1)); expect(exits).not.toHaveBeenCalled();
+    releases[0]!();
+    await vi.waitFor(() => expect(releases).toHaveLength(2)); expect(exits).not.toHaveBeenCalled();
+    releases[1]!();
+    await vi.waitFor(() => expect(exits).toHaveBeenCalledWith(0));
+    const db = new Database(join(dir, 'synced.db'), { readonly: true });
+    try { expect(db.prepare('SELECT message_id FROM outbox ORDER BY message_id').pluck().all()).toEqual(['111@g.us:BUFFERED_ONE', '111@g.us:BUFFERED_TWO']); }
+    finally { db.close(); }
+  } finally { for (const release of releases) release(); }
+});
