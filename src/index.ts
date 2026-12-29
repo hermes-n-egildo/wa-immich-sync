@@ -412,9 +412,12 @@ async function main(): Promise<void> {
   }
 
   const waShutdown = new AbortController();
-  await startWaClient({
+  const initialSock = await startWaClient({
     signal: waShutdown.signal,
     onDelivery: (task) => { track(task); },
+    beforeDisconnect: async () => {
+      while (backgroundTasks.size) await Promise.allSettled([...backgroundTasks]);
+    },
     authDir: getWaAuthDir(),
     syncFullHistory: config.backfill,
     logger,
@@ -557,8 +560,14 @@ async function main(): Promise<void> {
   // still shuts down gracefully; only the second forces an immediate exit.
   let shutdownSignals = 0;
   let adminServer: Awaited<ReturnType<typeof startAdminServer>> | undefined;
+  const prepareApply = (): void => {
+    // Flushing can admit acknowledged messages. Leave their socket and lookup
+    // gates usable and let the operator retry once those captures finish.
+    (currentSock ?? initialSock)?.ev.flush();
+    if (backgroundTasks.size) throw new AdminError(409, 'Photos or imports are still being captured. Retry Apply after they finish.');
+  };
   const shutdown = async (adminApply = false): Promise<void> => {
-    if (adminApply && backgroundTasks.size) throw new AdminError(409, 'Photos or imports are still being captured. Retry Apply after they finish.');
+    if (adminApply) prepareApply();
     shutdownSignals += 1;
     if (shutdownSignals > 1) {
       logger.warn('second shutdown signal received — exiting immediately');
@@ -567,15 +576,14 @@ async function main(): Promise<void> {
     }
     logger.info('shutting down');
     backfill?.stop();
+    waShutdown.abort(); // Flush accepted batches; client keeps their socket until they finish.
+    // Recovery and initial group lookup remain available to accepted captures.
+    if (adminApply) while (backgroundTasks.size) await Promise.allSettled([...backgroundTasks]);
     terminalConnection.abort(new Error('daemon stopping'));
     if (!backfillAlbumKnown) {
       backfillAlbumKnown = true;
       resolveFirstBackfillAlbum(backfillDefaultAlbum);
     }
-    waShutdown.abort(); // Flush accepted batches and prevent further reconnects.
-    // UI restarts must finish accepted captures before closing their database.
-    // Signal shutdowns retain their bounded escape hatch below.
-    if (adminApply) while (backgroundTasks.size) await Promise.allSettled([...backgroundTasks]);
     adminServer?.close();
     adminServer?.closeIdleConnections();
     healthMonitor.stop();
@@ -638,9 +646,7 @@ async function main(): Promise<void> {
         } catch { throw new AdminError(503, 'Could not refresh WhatsApp groups. Try again when the connection is ready.'); }
         finally { clearTimeout(timer); }
       },
-      beforeApply: () => {
-        if (backgroundTasks.size) throw new AdminError(409, 'Photos or imports are still being captured. Retry Apply after they finish.');
-      },
+      beforeApply: prepareApply,
       restart: () => shutdown(true),
     });
     logger.info({ host: admin.host, port: admin.port }, 'admin UI listening');

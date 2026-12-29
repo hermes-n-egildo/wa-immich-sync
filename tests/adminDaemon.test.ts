@@ -6,8 +6,9 @@ import { tmpdir } from 'node:os';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
-const mocks = vi.hoisted(() => ({ startWaClient: vi.fn(), download: vi.fn() }));
+const mocks = vi.hoisted(() => ({ startWaClient: vi.fn(), download: vi.fn(), reupload: vi.fn() }));
 vi.mock('../src/wa/client.ts', () => ({ startWaClient: mocks.startWaClient }));
+vi.mock('../src/wa/mediaReupload.ts', () => ({ requestMediaReupload: mocks.reupload }));
 vi.mock('@whiskeysockets/baileys', async (original) => ({
   ...(await original<typeof import('@whiskeysockets/baileys')>()), downloadMediaMessage: mocks.download,
 }));
@@ -44,6 +45,7 @@ beforeEach(async () => {
   for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
   mocks.startWaClient.mockReset().mockResolvedValue(undefined);
   mocks.download.mockReset().mockResolvedValue(Buffer.from('synthetic photo'));
+  mocks.reupload.mockReset().mockImplementation(async (_sock, message) => message);
 });
 async function stop() {
   const before = exits.mock.calls.length;
@@ -67,14 +69,14 @@ async function post(path: string, body: object) {
   const res = await fetch(url + path, { method: 'POST', headers: { Authorization: auth, 'Content-Type': 'application/json', 'X-Admin-Action': '1', 'If-Match': s.revision }, body: JSON.stringify(body) });
   expect(res.status, await res.text()).toBe(200);
 }
-async function boot() {
+async function boot(resolveGroups = true) {
   vi.resetModules(); await import('../src/index.ts');
   await vi.waitFor(async () => expect((await state()).restarting).toBe(false));
   const options = mocks.startWaClient.mock.calls.at(-1)![0];
-  const sock = { ws: { isOpen: true, on: vi.fn() }, groupFetchAllParticipating: vi.fn(async () => ({
+  const sock = { ev: { flush: vi.fn() }, ws: { isOpen: true, on: vi.fn() }, groupFetchAllParticipating: vi.fn(async () => ({
     a: { id: '111@g.us', subject: 'Original group' }, b: { id: '222@g.us', subject: 'Bob’s group' },
   })) };
-  await options.onReady(sock);
+  if (resolveGroups) await options.onReady(sock);
   return { options, sock };
 }
 const photo = (jid: string, id: string) => ({ key: { remoteJid: jid, id }, messageTimestamp: Math.floor(Date.now() / 1000), message: { imageMessage: { mimetype: 'image/jpeg' } } });
@@ -117,6 +119,45 @@ it('applies user changes through the real daemon, preserves removed-owner media 
     expect(db.prepare('SELECT attempts, next_try_at, last_error FROM outbox').get()).toEqual(paused);
     expect(mocks.startWaClient).toHaveBeenCalledTimes(2); // One per process, no admin pairing.
   } finally { db.close(); }
+});
+
+it.each(['expired media', 'initial group lookup'])('defers Apply after flushing a photo needing %s without revoking its capture prerequisites', async (kind) => {
+  const daemon = await boot(kind !== 'initial group lookup');
+  let resolveGroups!: (groups: object) => void;
+  let ready: Promise<void> | undefined;
+  if (kind === 'initial group lookup') {
+    daemon.sock.groupFetchAllParticipating.mockImplementationOnce(() => new Promise((resolve) => { resolveGroups = resolve as never; }));
+    ready = daemon.options.onReady(daemon.sock);
+  }
+  let finishRecovery!: () => void;
+  if (kind === 'expired media') {
+    mocks.reupload.mockImplementationOnce((_sock, message) => new Promise((resolve) => { finishRecovery = () => resolve(message); }));
+    mocks.download.mockImplementation(async (message, _type, _options, context) => {
+      await context.reuploadRequest(message);
+      return Buffer.from('recovered photo');
+    });
+  }
+  let delivery: Promise<void> | undefined;
+  daemon.sock.ev.flush.mockImplementationOnce(() => {
+    delivery = daemon.options.onMessage(daemon.sock, photo('111@g.us', 'FLUSHED'));
+    daemon.options.onDelivery(delivery);
+  });
+  const s = await state();
+  const response = await fetch(url + '/api/apply', { method: 'POST', headers: { Authorization: auth, 'Content-Type': 'application/json', 'X-Admin-Action': '1', 'If-Match': s.revision }, body: '{}' });
+  expect(response.status).toBe(409);
+  expect(daemon.options.signal.aborted).toBe(false); expect(exits).not.toHaveBeenCalled();
+  if (kind === 'expired media') {
+    await vi.waitFor(() => expect(finishRecovery).toBeTypeOf('function')); finishRecovery();
+  } else {
+    resolveGroups({ a: { id: '111@g.us', subject: 'Original group' } }); await ready;
+  }
+  await delivery;
+  await vi.waitFor(() => {
+    const db = new Database(join(dir, 'synced.db'), { readonly: true });
+    try { expect(db.prepare('SELECT COUNT(*) n FROM outbox WHERE message_id = ?').get('111@g.us:FLUSHED')).toEqual({ n: 1 }); }
+    finally { db.close(); }
+  });
+  await post('/api/apply', {}); await vi.waitFor(() => expect(exits).toHaveBeenCalledWith(0));
 });
 
 it('starts an empty installation for first-user setup without a legacy key or whitelist', async () => {
@@ -165,10 +206,13 @@ it('cancels a scheduled Apply if a photo starts in its response-to-restart windo
   } finally { finish?.(); await captured; }
 });
 
-it('finishes every photo in a buffered batch flushed by Apply before closing its database', async () => {
+it.each(['direct download', 'phone recovery'])('finishes every photo in a late buffered batch needing %s before closing its database', async (kind) => {
   const daemon = await boot();
   const releases: (() => void)[] = [];
-  mocks.download.mockImplementation(() => new Promise((resolve) => { releases.push(() => resolve(Buffer.from('buffered photo'))); }));
+  mocks.download.mockImplementation(async (message, _type, _options, context) => {
+    if (kind === 'phone recovery') await context.reuploadRequest(message);
+    return new Promise((resolve) => { releases.push(() => resolve(Buffer.from('buffered photo'))); });
+  });
   daemon.options.signal.addEventListener('abort', () => {
     const task = (async () => {
       await daemon.options.onMessage(daemon.sock, photo('111@g.us', 'BUFFERED_ONE'));
@@ -183,6 +227,7 @@ it('finishes every photo in a buffered batch flushed by Apply before closing its
     await vi.waitFor(() => expect(releases).toHaveLength(2)); expect(exits).not.toHaveBeenCalled();
     releases[1]!();
     await vi.waitFor(() => expect(exits).toHaveBeenCalledWith(0));
+    expect(mocks.reupload).toHaveBeenCalledTimes(kind === 'phone recovery' ? 2 : 0);
     const db = new Database(join(dir, 'synced.db'), { readonly: true });
     try { expect(db.prepare('SELECT message_id FROM outbox ORDER BY message_id').pluck().all()).toEqual(['111@g.us:BUFFERED_ONE', '111@g.us:BUFFERED_TWO']); }
     finally { db.close(); }

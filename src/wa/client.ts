@@ -38,6 +38,8 @@ export interface WaClientOptions {
   signal?: AbortSignal;
   /** Tracks each complete accepted delivery, including later messages in its batch. */
   onDelivery?: (task: Promise<void>) => void;
+  /** Finish app-deferred captures while their socket still supports recovery. */
+  beforeDisconnect?: () => Promise<void>;
   /** Request WhatsApp history sync on link (enables best-effort backfill). */
   syncFullHistory: boolean;
   logger: Logger;
@@ -255,9 +257,15 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
       opts.logger.error(err, 'onHistory handler failed');
     }
   };
+  const deliveries = new Set<Promise<void>>();
+  const trackDelivery = (task: Promise<void>): void => {
+    deliveries.add(task);
+    void task.then(() => deliveries.delete(task), () => deliveries.delete(task));
+    opts.onDelivery?.(task);
+  };
   const deliver = (events: Partial<BaileysEventMap>): void => {
-    if (events['messages.upsert']) { const task = onUpsert(events['messages.upsert']); opts.onDelivery?.(task); }
-    if (events['messaging-history.set']) { const task = onHistory(events['messaging-history.set']); opts.onDelivery?.(task); }
+    if (events['messages.upsert']) trackDelivery(onUpsert(events['messages.upsert']));
+    if (events['messaging-history.set']) trackDelivery(onHistory(events['messaging-history.set']));
   };
   sock.ev.process(deliver);
   // Baileys removes all listeners when a connection ends, but can still be handing
@@ -271,7 +279,13 @@ export async function startWaClient(opts: WaClientOptions): Promise<WASocket> {
   function stop(): void {
     watchdog.stop(); clearTimeout(quietTimer);
     sock.ev.flush();
-    sock.end(new Error('supervised restart'));
+    // A flushed photo may still need this socket for phone recovery. Signal
+    // abort prevents reconnects, but does not revoke accepted deliveries.
+    void (async () => {
+      while (deliveries.size) await Promise.allSettled([...deliveries]);
+      await opts.beforeDisconnect?.();
+      sock.end(new Error('supervised restart'));
+    })().catch((err) => opts.logger.error(err, 'supervised socket shutdown failed'));
   }
   if (opts.signal?.aborted) stop();
   else opts.signal?.addEventListener('abort', stop, { once: true });
