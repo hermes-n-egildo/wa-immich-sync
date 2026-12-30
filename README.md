@@ -304,6 +304,11 @@ owner identity. Never assign it a different owner. A replacement from another
 owner is refused.
 
 Changes are saved but **do not affect the running daemon until Apply and restart**.
+A persistent bottom bar keeps **Restart required** and the Apply button visible while
+scrolling, including on mobile. It reserves space so the last form fields remain reachable.
+After Apply, the page waits for both the WhatsApp connection and its group lookup,
+and refreshes group names automatically. If discovery does not finish within about
+90 seconds, it shows a retry message; **Refresh** retries without saving or restarting.
 Apply refuses while photos/imports are being captured; retry after they finish.
 It also checks again just before restarting, so a newly arriving photo cancels
 the scheduled restart with an actionable message. Accepted buffered delivery

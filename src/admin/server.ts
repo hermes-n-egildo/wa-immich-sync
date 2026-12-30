@@ -48,7 +48,7 @@ export function adminSettings(): AdminSettings | undefined {
 export async function startAdminServer(opts: {
   settings: AdminSettings;
   store: AdminStore;
-  groups: () => { connected: boolean; groups: { jid: string; name: string }[] };
+  groups: () => { connected: boolean; groupsReady: boolean; groups: { jid: string; name: string }[] };
   refreshGroups?: () => Promise<void>;
   activeRevision?: string;
   beforeApply?: () => void;

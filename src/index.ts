@@ -631,7 +631,7 @@ async function main(): Promise<void> {
   if (admin && adminStore) {
     adminServer = await startAdminServer({ settings: admin, store: adminStore,
       activeRevision: adminActiveRevision,
-      groups: () => ({ connected: !!currentSock?.ws.isOpen, groups: adminGroups }),
+      groups: () => ({ connected: !!currentSock?.ws.isOpen, groupsReady: !!(currentSock?.ws.isOpen && groupsKnown.has(currentSock)), groups: adminGroups }),
       refreshGroups: async () => {
         const sock = currentSock;
         if (!sock?.ws.isOpen) throw new AdminError(503, 'WhatsApp is disconnected. Try again after it reconnects.');
