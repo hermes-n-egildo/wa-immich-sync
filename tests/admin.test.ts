@@ -31,7 +31,7 @@ beforeEach(async () => {
   store.initialize();
   settings = { path: store.path, password: 'synthetic-password-123', host: '127.0.0.1', port: 0 };
   restart = vi.fn();
-  admin = await startAdminServer({ store, settings, restart, groups: () => ({ connected: true, groups: [{ jid: '111@g.us', name: '<Family & friends>' }] }) });
+  admin = await startAdminServer({ store, settings, restart, groups: () => ({ connected: true, groupsReady: true, groups: [{ jid: '111@g.us', name: '<Family & friends>' }] }) });
   settings.port = (admin.address() as AddressInfo).port;
   url = `http://127.0.0.1:${settings.port}`;
   vi.stubEnv('IMMICH_ROUTING_FILE', store.path);

@@ -1,6 +1,7 @@
 'use strict';
 const $ = (selector) => document.querySelector(selector);
 let state; let keyUser; let keyRevision; let routeRevision; let busy = false;
+let applying = false; let discoveryTimer; let pollGeneration = 0; let refreshSequence = 0;
 const message = (text, error = false) => { const el = $('#message'); el.textContent = text; el.className = error ? 'error' : ''; el.hidden = false; };
 function el(tag, text, className) { const e = document.createElement(tag); if (text) e.textContent = text; if (className) e.className = className; return e; }
 function option(label, value) { const e = el('option', label); e.value = value; return e; }
@@ -13,7 +14,49 @@ async function request(path, action, revision = state?.revision) {
   if (!response.ok) throw new Error(data.error || 'The request failed.');
   return data;
 }
-async function refresh() { state = await request('/api/state'); render(); }
+async function refresh() {
+  const sequence = ++refreshSequence;
+  const next = await request('/api/state');
+  if (sequence === refreshSequence) { state = next; render(); }
+}
+const groupsReady = () => state.connected && state.groupsReady;
+function sizePendingBar() {
+  const bar = $('#pending');
+  document.body.style.setProperty('--pending-space', `${bar.hidden ? 0 : bar.getBoundingClientRect().height}px`);
+}
+function renderPending() {
+  $('#pending').hidden = !(state.pendingRestart || state.restarting || applying);
+  $('#pending-title').textContent = applying ? (!state.pendingRestart && !state.restarting ? 'Changes applied. Loading groups…' : 'Applying changes…') : 'Restart required';
+  $('#pending-copy').textContent = applying ? 'Waiting for WhatsApp to reconnect and refresh group names. Pairing and queued media are kept.' : 'Saved changes are not active. Apply them before sending media to a new group.';
+  sizePendingBar();
+}
+function stopPolling() { ++pollGeneration; clearTimeout(discoveryTimer); }
+function pollForReady(afterApply = false) {
+  stopPolling(); const generation = pollGeneration; let remaining = 45;
+  const finish = (error) => {
+    if (afterApply) {
+      applying = false; busy = false; $('#apply').disabled = false; renderPending();
+      message(error || 'Changes applied. WhatsApp is connected and group names are refreshed.', !!error);
+    } else if (error) { $('#groups-help').textContent = error; }
+  };
+  const reconnect = async () => {
+    if (generation !== pollGeneration) return;
+    try {
+      await refresh();
+      if (generation !== pollGeneration) return;
+      if (afterApply && state.restartError) { finish(state.restartError); return; }
+      if ((!afterApply || (!state.pendingRestart && !state.restarting)) && groupsReady()) { finish(); return; }
+    } catch { /* The supervised process may still be restarting. */ }
+    if (generation !== pollGeneration) return;
+    if (--remaining > 0) discoveryTimer = setTimeout(reconnect, 2000);
+    else finish(afterApply ? (!state.pendingRestart && !state.restarting ? 'Changes applied, but WhatsApp groups are not ready. Use Refresh to retry.' : 'Could not confirm the restart. Check the container or supervisor, then use Refresh.') : 'WhatsApp groups are still unavailable. Use Refresh to retry.');
+  };
+  discoveryTimer = setTimeout(reconnect, 2000);
+}
+const pendingObserver = new ResizeObserver(sizePendingBar);
+pendingObserver.observe($('#pending'));
+window.addEventListener('resize', sizePendingBar);
+window.addEventListener('pagehide', () => { stopPolling(); pendingObserver.disconnect(); window.removeEventListener('resize', sizePendingBar); }, { once: true });
 async function save(action, success, revision = state.revision) {
   if (busy) return false;
   busy = true; document.querySelectorAll('button').forEach((b) => { b.disabled = true; });
@@ -23,7 +66,8 @@ async function save(action, success, revision = state.revision) {
 }
 function render() {
   $('#connection').textContent = state.connected ? 'WhatsApp connected' : 'WhatsApp disconnected';
-  $('#pending').hidden = !state.pendingRestart;
+  renderPending();
+  $('#groups-help').textContent = groupsReady() ? (state.groups.length ? 'Choose a joined WhatsApp group, or paste its exact ID.' : 'No joined groups found. Add the bridge WhatsApp account to your group, then use Refresh.') : 'Waiting for WhatsApp to connect and load group names…';
   const users = $('#users'); users.replaceChildren();
   if (!state.users.length) users.append(el('p', 'Add your first Immich user, then connect a WhatsApp group.'));
   for (const u of state.users) {
@@ -75,6 +119,7 @@ $('#refresh').addEventListener('click', async () => {
     let groupError;
     try { await request('/api/refresh-groups', {}); } catch (e) { groupError = e.message; }
     await refresh(); message(groupError ? `Settings refreshed. ${groupError}` : 'Users and WhatsApp groups refreshed.', !!groupError);
+    if (!groupsReady()) pollForReady();
   }
   catch (e) { message(e.message, true); }
   finally { $('#refresh').disabled = false; }
@@ -105,16 +150,10 @@ $('#rotate-key').addEventListener('submit', async (event) => {
 });
 $('#apply').addEventListener('click', async () => {
   if (busy || !confirm('Restart the bridge to apply these settings? Pairing and queued photos are preserved.')) return;
-  busy = true; $('#apply').disabled = true;
+  busy = true; applying = true; $('#apply').disabled = true; renderPending();
   try {
-    await request('/api/apply', {}); message('Restarting. This page will reconnect automatically.');
-    let remaining = 45;
-    const reconnect = async () => {
-      try { await refresh(); if (state.restartError) { busy = false; $('#apply').disabled = false; message(state.restartError, true); return; } if (!state.pendingRestart && !state.restarting) { busy = false; $('#apply').disabled = false; message('Changes applied. The bridge has restarted.'); return; } } catch { /* Wait for the supervised process to return. */ }
-      if (--remaining > 0) setTimeout(reconnect, 2000);
-      else { busy = false; $('#apply').disabled = false; message('The bridge has not returned yet. Check its container or process supervisor, then refresh this page.', true); }
-    };
-    setTimeout(reconnect, 2000);
-  } catch (e) { busy = false; $('#apply').disabled = false; message(e.message, true); }
+    await request('/api/apply', {}); message('Restarting. Group names will refresh automatically.');
+    pollForReady(true);
+  } catch (e) { applying = false; busy = false; $('#apply').disabled = false; renderPending(); message(e.message, true); }
 });
-refresh().catch((e) => message(`Cannot load settings: ${e.message}`, true));
+refresh().then(() => { if (!groupsReady()) pollForReady(); }).catch((e) => message(`Cannot load settings: ${e.message}`, true));
