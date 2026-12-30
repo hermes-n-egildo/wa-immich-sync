@@ -32,6 +32,7 @@ function renderPending() {
 }
 function stopPolling() { ++pollGeneration; clearTimeout(discoveryTimer); }
 function pollForReady(afterApply = false) {
+  if (applying && !afterApply) return;
   stopPolling(); const generation = pollGeneration; let remaining = 45;
   const finish = (error) => {
     if (afterApply) {

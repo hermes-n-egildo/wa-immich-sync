@@ -184,3 +184,26 @@ it('reports a cancelled delayed restart without claiming the groups were refresh
   expect(document.querySelector<HTMLButtonElement>('#apply')!.disabled).toBe(false);
   expect(document.querySelector<HTMLElement>('#pending')!.hidden).toBe(false);
 });
+
+it('keeps Apply polling in charge when an earlier manual Refresh completes during restart', async () => {
+  vi.useFakeTimers(); state.pendingRestart = true; state.groupsReady = false;
+  await boot();
+  const originalFetch = vi.mocked(fetch).getMockImplementation()!;
+  let completeRefresh!: (response: Response) => void;
+  vi.mocked(fetch).mockImplementation((path, options) => path === '/api/refresh-groups'
+    ? new Promise<Response>((resolve) => { completeRefresh = resolve; })
+    : originalFetch(path, options));
+  click('#refresh'); await vi.advanceTimersByTimeAsync(0);
+  click('#apply'); await vi.advanceTimersByTimeAsync(0);
+  expect(state.restarting).toBe(true);
+  completeRefresh(new Response(JSON.stringify({ refreshed: true })));
+  await vi.advanceTimersByTimeAsync(0);
+  state.pendingRestart = false; state.restarting = false; state.connected = true; state.groupsReady = true;
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(document.querySelector<HTMLButtonElement>('#apply')!.disabled).toBe(false);
+  expect(document.querySelector<HTMLElement>('#pending')!.hidden).toBe(true);
+  expect(document.querySelector('#message')!.textContent).toContain('group names are refreshed');
+  vi.mocked(fetch).mockImplementation(originalFetch);
+  click('#refresh'); await vi.advanceTimersByTimeAsync(0);
+  expect(document.querySelector('#message')!.textContent).toBe('Users and WhatsApp groups refreshed.');
+});
